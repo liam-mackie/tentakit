@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/app"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+authors = ["Liam Mackie"]
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

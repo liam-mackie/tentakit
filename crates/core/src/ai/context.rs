@@ -1,0 +1,224 @@
+//! Builds the enriched request for the free-form "ask" flow. A small model has
+//! no clock, no idea what platform it's on, and no way to decode a token, so it
+//! guesses — and guesses wrong. This assembles a system prompt plus a block of
+//! pre-computed facts (the real time, the actual decoded token, the tool
+//! catalogue) so the model answers from supplied ground truth instead. Pure and
+//! deterministic: `now` is injected, so it unit-tests without a model or a clock.
+
+use crate::detect::{detect, extract_for_tool};
+use crate::registry::Registry;
+use crate::tool::{Input, Params};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
+
+/// The system prompt and context block for one ask. A provider sends `system`
+/// as the system turn and puts `context` ahead of the user's question (see
+/// [`Provider::ask_with`](crate::ai::Provider::ask_with)).
+#[derive(Debug, Clone)]
+pub struct AskRequest {
+    pub system: String,
+    pub context: String,
+}
+
+/// Longest slice of a pre-computed tool output we inline: enough to carry the
+/// useful facts (decoded claims, a converted date) without flooding the prompt.
+const MAX_PRECOMPUTED_CHARS: usize = 600;
+
+/// Longest user input echoed back into the context. Roomy — a token or a couple
+/// of paragraphs — but bounded so the prompt (and latency) stays sane.
+const MAX_ASK_INPUT_CHARS: usize = 4000;
+
+/// Only detections at least this confident are trusted enough to pre-run. Ties
+/// to the heuristic scores in `detect`: JWT/JSON/URL/timestamp clear it, the
+/// weaker guesses don't.
+const PRECOMPUTE_MIN_CONFIDENCE: f32 = 0.6;
+
+/// At most this many tools are pre-run, highest-confidence first.
+const MAX_PRECOMPUTED_TOOLS: usize = 2;
+
+/// Identity and guidance. Kept terse: the value is in the facts under CONTEXT,
+/// and a 0.5B model follows short instructions better than long ones.
+const SYSTEM: &str = "You are Tentakit's assistant, embedded in a developer toolkit. \
+Answer concisely about the text the developer gives you. Ground your answer in the facts \
+under CONTEXT below — they are authoritative and current, so rely on them instead of your \
+own assumptions (for instance, use the current time given rather than guessing it). If the \
+facts don't settle the question, say so. No preamble.";
+
+/// Assemble the system prompt and context for asking about `input`. `now` is
+/// injected so the "current time" facts are deterministic under test.
+pub fn build_ask(input: &str, registry: &Registry, now: DateTime<Utc>) -> AskRequest {
+    let mut ctx = String::from("CONTEXT\n\n");
+
+    // Current time, three ways — the fact the model most reliably invents.
+    ctx.push_str("Current time:\n");
+    ctx.push_str(&format!("- ISO 8601 (UTC): {}\n", now.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    ctx.push_str(&format!(
+        "- Local: {}\n",
+        now.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S %:z")
+    ));
+    ctx.push_str(&format!("- Unix seconds: {}\n", now.timestamp()));
+
+    ctx.push_str(&format!("\nPlatform: {}\n", std::env::consts::OS));
+
+    ctx.push_str(&format!("\nAvailable tools: {}\n", tool_names(registry)));
+
+    // Pre-run whatever the heuristics recognise so the model reasons over the
+    // decoded result, not the raw blob.
+    for (name, body) in precompute(input, registry) {
+        ctx.push_str(&format!("\nPre-computed by {name}:\n{body}\n"));
+    }
+
+    // The input itself goes last, so it sits freshest in the model's context.
+    let trimmed = input.trim();
+    if !trimmed.is_empty() {
+        let (clipped, truncated) = super::clip(trimmed, MAX_ASK_INPUT_CHARS);
+        ctx.push_str("\nUser input:\n");
+        ctx.push_str(clipped);
+        if truncated {
+            ctx.push_str("\n[input truncated]");
+        }
+        ctx.push('\n');
+    }
+
+    AskRequest { system: SYSTEM.to_string(), context: ctx }
+}
+
+/// The current instant, for callers (like the CLI) that want to feed
+/// [`build_ask`] without taking a direct `chrono` dependency of their own.
+pub fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// Comma-separated tool display names, in registration order.
+fn tool_names(registry: &Registry) -> String {
+    registry.all().iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
+}
+
+/// Run the heuristically-detected tools over `input` and return
+/// `(tool name, truncated output body)` for each. Highest-confidence first,
+/// capped, deduped by tool, and best-effort: any tool error is skipped silently.
+fn precompute(input: &str, registry: &Registry) -> Vec<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    for det in detect(&Input::text(trimmed))
+        .into_iter()
+        .filter(|d| d.confidence >= PRECOMPUTE_MIN_CONFIDENCE)
+    {
+        if out.len() >= MAX_PRECOMPUTED_TOOLS {
+            break;
+        }
+        if seen.contains(&det.tool_id) {
+            continue;
+        }
+        let Some(tool) = registry.get(det.tool_id) else { continue };
+
+        let mut params = Params::new();
+        for (k, v) in &det.params {
+            params.set(*k, *v);
+        }
+        let params = params.with_defaults(&tool.params());
+
+        // Mirror the app's AI-run fallback: try the whole input, and if the tool
+        // can't parse it, retry on the first embedded fragment it can act on.
+        let run_on = |text: &str| {
+            let inp = if text.trim().is_empty() { Input::Empty } else { Input::text(text) };
+            tool.run(&inp, &params)
+        };
+        let output = run_on(trimmed)
+            .ok()
+            .or_else(|| extract_for_tool(trimmed, det.tool_id).and_then(|frag| run_on(&frag).ok()));
+
+        if let Some(output) = output {
+            seen.push(det.tool_id);
+            let (body, truncated) = super::clip(output.body.trim(), MAX_PRECOMPUTED_CHARS);
+            let body = if truncated { format!("{body}\n[output truncated]") } else { body.to_string() };
+            out.push((tool.name().to_string(), body));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixed instant: 2023-11-14T22:13:20Z. Keeps the time facts deterministic.
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000, 0).unwrap()
+    }
+
+    fn build(input: &str) -> AskRequest {
+        build_ask(input, &Registry::with_builtins(), fixed_now())
+    }
+
+    #[test]
+    fn context_carries_time_platform_and_tools() {
+        let req = build("");
+        assert!(req.system.contains("Tentakit"));
+
+        let c = &req.context;
+        assert!(c.contains("Current time:"));
+        assert!(c.contains("ISO 8601 (UTC): 2023-11-14T22:13:20Z"), "time not from injected now: {c}");
+        assert!(c.contains("Unix seconds: 1700000000"));
+        assert!(c.contains("Local:"));
+        assert!(c.contains(&format!("Platform: {}", std::env::consts::OS)));
+        // The tool list should name real tools from the registry.
+        assert!(c.contains("Available tools:"));
+        assert!(c.contains("JWT Decoder"), "tool list missing a known tool: {c}");
+    }
+
+    #[test]
+    fn jwt_input_includes_decoded_claims() {
+        // {"alg":"HS256","typ":"JWT"} . {"sub":"1234567890","name":"John Doe","iat":1516239022}
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let c = build(jwt).context;
+        assert!(c.contains("Pre-computed by JWT Decoder:"), "no pre-computed section: {c}");
+        // A decoded claim must appear, not just the raw token.
+        assert!(c.contains("John Doe"), "decoded claim missing: {c}");
+        assert!(c.contains("\"sub\""));
+    }
+
+    #[test]
+    fn timestamp_input_includes_conversion() {
+        let c = build("1516239022").context;
+        assert!(c.contains("Pre-computed by Timestamp Converter:"), "no pre-computed section: {c}");
+        assert!(c.contains("2018-01-18"), "converted date missing: {c}");
+    }
+
+    #[test]
+    fn plain_prose_has_no_precomputed_section() {
+        let c = build("what is the current date and time?").context;
+        assert!(!c.contains("Pre-computed by"), "unexpected pre-computed section: {c}");
+        // But it still ends with the user's text.
+        assert!(c.contains("User input:"));
+        assert!(c.contains("what is the current date and time?"));
+    }
+
+    #[test]
+    fn empty_input_omits_user_section() {
+        let c = build("   ").context;
+        assert!(!c.contains("User input:"));
+        assert!(!c.contains("Pre-computed by"));
+    }
+
+    #[test]
+    fn long_input_is_truncated() {
+        let long = "x".repeat(MAX_ASK_INPUT_CHARS + 500);
+        let c = build(&long).context;
+        assert!(c.contains("[input truncated]"), "no truncation marker: len {}", c.len());
+        assert!(!c.contains(&long), "full oversized input embedded verbatim");
+    }
+
+    #[test]
+    fn precomputed_output_is_bounded() {
+        // A JSON blob large enough to overflow the pre-computed cap.
+        let big = format!("{{\"data\":\"{}\"}}", "a".repeat(MAX_PRECOMPUTED_CHARS * 2));
+        let c = build(&big).context;
+        assert!(c.contains("Pre-computed by"), "expected JSON to be pre-run: {}", &c[..c.len().min(200)]);
+        assert!(c.contains("[output truncated]"), "pre-computed body not truncated");
+    }
+}

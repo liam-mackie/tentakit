@@ -1,0 +1,29 @@
+[package]
+name = "tentakit-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+candle-core = "0.11.0"
+candle-transformers = "0.11.0"
+chrono = "0.4.45"
+heck = "0.5.0"
+hex = "0.4.3"
+md-5 = "0.11.0"
+nucleo-matcher = "0.3.1"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }
+rustls = { version = "0.23.41", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha1 = "0.11.0"
+sha2 = "0.11.0"
+thiserror = "2.0.18"
+tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
+uuid = { version = "1.23.4", features = ["v4", "v7"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11.0", features = ["metal"] }
+candle-transformers = { version = "0.11.0", features = ["metal"] }

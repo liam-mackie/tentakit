@@ -5,8 +5,9 @@ use iced::alignment::Vertical;
 use iced::widget::{Row, Space, button, container, mouse_area, row, text};
 use iced::{Element, Length};
 
-use crate::app::{App, Message, count, pad, plural};
+use crate::app::{App, FlashKind, Message, count, pad, plural};
 use crate::icons::{self, icon};
+use crate::keys::Action;
 use crate::theme::{self, Tokens};
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
@@ -48,7 +49,7 @@ pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     }
     if app.hotkey_hint {
         right = right.push(
-            text("⌥ Space").size(11.5).font(theme::mono()).color(t.fg_faint),
+            text(app.hint(Action::Summon)).size(11.5).font(theme::mono()).color(t.fg_faint),
         );
     }
     let glyph = match app.config.theme {
@@ -63,9 +64,12 @@ pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
             .style(theme::status_button(t)),
     );
 
-    let bar = row![left, Space::new().width(Length::Fill), right]
-        .align_y(Vertical::Center)
-        .padding(pad(6.0, 14.0));
+    let mut bar = Row::new().align_y(Vertical::Center).spacing(12.0).push(left);
+    // A transient save confirmation / error sits just right of the counts.
+    if let Some(flash) = flash(app, t) {
+        bar = bar.push(flash);
+    }
+    let bar = bar.push(Space::new().width(Length::Fill)).push(right).padding(pad(6.0, 14.0));
 
     // The status bar is a window drag region; its cells (syntax, theme) capture
     // the press first, so they still toggle rather than start a drag.
@@ -73,6 +77,24 @@ pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
         .width(Length::Fill)
         .style(theme::band(t, iced::border::bottom(crate::app::CORNER)))
         .into()
+}
+
+/// The transient status flash (save confirmation or error), tinted by kind.
+fn flash<'a>(app: &'a App, t: Tokens) -> Option<Element<'a, Message>> {
+    let (message, kind, _) = app.status_flash.as_ref()?;
+    let (glyph, color) = match kind {
+        FlashKind::Info => (icons::CHECK, t.success),
+        FlashKind::Danger => (icons::TRIANGLE_ALERT, t.danger),
+    };
+    Some(
+        row![
+            icon(glyph, 12.0).color(color),
+            text(message.clone()).size(11.5).color(color),
+        ]
+        .spacing(6.0)
+        .align_y(Vertical::Center)
+        .into(),
+    )
 }
 
 fn sep(t: Tokens) -> Element<'static, Message> {

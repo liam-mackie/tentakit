@@ -6,6 +6,7 @@ mod case;
 mod hash;
 mod json;
 mod jwt;
+mod shell;
 mod time;
 mod timefmt;
 mod url;
@@ -23,5 +24,6 @@ pub fn builtins() -> Vec<Box<dyn Tool>> {
         Box::new(hash::HashTool),
         Box::new(time::TimeConvert),
         Box::new(case::CaseConvert),
+        Box::new(shell::ShellRun),
     ]
 }

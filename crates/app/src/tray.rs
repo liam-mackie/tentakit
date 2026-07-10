@@ -14,9 +14,9 @@ const SIZE: u32 = 44;
 
 /// Builds the tray icon and menu, forwarding clicks and menu picks into the
 /// bridge channel. Left-click toggles the window; the menu carries Show/Hide
-/// and Quit. Returns `None` (after logging) on failure — the tray is a
-/// convenience, not a requirement.
-pub fn create(sender: UnboundedSender<Bridge>) -> Option<TrayIcon> {
+/// and Quit. The tooltip names the configured summon chord. Returns `None`
+/// (after logging) on failure — the tray is a convenience, not a requirement.
+pub fn create(sender: UnboundedSender<Bridge>, summon_hint: String) -> Option<TrayIcon> {
     let menu = Menu::new();
     let show = MenuItem::with_id("show", "Show/Hide Tentakit", true, None);
     let quit = MenuItem::with_id("quit", "Quit Tentakit", true, None);
@@ -50,9 +50,11 @@ pub fn create(sender: UnboundedSender<Bridge>) -> Option<TrayIcon> {
         }
     };
 
+    let tooltip =
+        if summon_hint.is_empty() { "Tentakit".to_string() } else { format!("Tentakit · {summon_hint}") };
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Tentakit")
+        .with_tooltip(tooltip)
         .with_icon(icon)
         .with_menu_on_left_click(false);
 

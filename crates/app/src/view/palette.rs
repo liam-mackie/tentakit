@@ -190,6 +190,7 @@ fn category_glyph(category: &str) -> char {
         "Generate" => icons::DICES,
         "Crypto / Certs" => icons::SHIELD,
         "Text / Data" => icons::TYPE,
+        "System" => icons::TERMINAL,
         "AI" => icons::BOT,
         _ => icons::COMMAND,
     }

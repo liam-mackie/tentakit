@@ -11,18 +11,23 @@ and the UI run exactly the same code.
 
 ## Features
 
-- **8 tools** across four categories:
+- **9 tools** across five categories:
   - Encode / Decode — `base64`, `jwt.decode`, `url`
   - Format / Validate — `json.format`
   - Generate — `hash`, `uuid.generate`
   - Text / Data — `case.convert`, `time.convert`
+  - System — `shell.run`
 - **Auto-detection** — pasted text is sniffed by local heuristics (no network),
   and the likely actions surface as suggestion chips above the editor.
 - **Tabs with persistence** — multiple scratch buffers; content, order, and the
-  active tab are autosaved and restored on next launch.
+  active tab are autosaved and restored on next launch. Click the active tab's
+  title to rename it inline.
+- **Save to file** — ⌘S writes the tab to its file (⌘⇧S opens a save dialog and
+  remembers the path across restarts).
 - **Command palette** — ⌘K to search every tool; detected tools are suggested
   first.
-- **Summon hotkey** — ⌥Space shows/hides the window from anywhere.
+- **Summon hotkey** — ⌥Space (Ctrl+Alt+Space on Windows) shows/hides the window
+  from anywhere.
 - **System tray** — the process stays resident; left-click or the tray menu
   toggles the window, and Quit exits.
 - **CLI parity** — anything the UI can do is scriptable and reads stdin, so tools
@@ -52,6 +57,7 @@ tentakit run base64 -p mode=decode aGVsbG8=
 tentakit run hash "hello" -p algorithm=sha256
 tentakit run uuid.generate -p version=v7 -p count=3
 pbpaste | tentakit run url            # -p mode=encode|decode (default decode)
+tentakit run shell.run 'echo "hi $(date +%Y)"'   # runs under $SHELL from home
 
 # Ask the configured AI provider about piped text (optional, opt-in — see AI below)
 echo "$SOME_TEXT" | tentakit ask "what is this and how do I decode it"
@@ -68,11 +74,21 @@ Parameters are passed as `-p key=value` (repeatable). Tool parameters:
 | `uuid.generate` | `version=v4\|v7` (default `v4`), `count=N` (1–1000, default 1) |
 | `case.convert` | `to=camel\|pascal\|snake\|kebab\|constant\|title\|upper\|lower` (default `snake`) |
 | `time.convert` | `unit=auto\|s\|ms` (default `auto`) |
+| `shell.run` | `timeout=N` seconds (default `10`, max `120`) |
 | `jwt.decode` | none |
+
+`shell.run` runs its input under the user's shell from the home directory,
+captures stdout/stderr and the exit status, and kills the process on timeout.
+It is palette- and CLI-only: it has no auto-detection and is never offered by the
+AI, so it can only run when you name it.
 
 ## Keyboard map
 
-`⌘` is the command key on macOS, `Ctrl` elsewhere.
+Every chord below is a default — all of them are rebindable in Settings →
+Keyboard, or by hand in the `[keys]` block of `config.toml` (see
+[Configuration](#configuration)). `⌘` is the command key on macOS and `Ctrl`
+elsewhere, so one binding set stays right on every OS; hints render in the
+running platform's style (`⌘K` on macOS, `Ctrl+K` on Windows/Linux).
 
 | Chord | Action |
 |---|---|
@@ -82,11 +98,15 @@ Parameters are passed as `-p key=value` (repeatable). Tool parameters:
 | ⌘1 … ⌘3 | Open/switch the popup to detection N |
 | ⏎ / ⇥ / ⌘C (popup open) | Replace / insert at cursor / copy the selected result |
 | ⌘T / ⌘W | New / close tab |
+| ⌘S / ⌘⇧S | Save the tab to its file / Save As (choose a file) |
 | Ctrl+Tab, Ctrl+Shift+Tab (also ⌘⇧] / ⌘⇧[) | Next / previous tab |
 | ⌘⇧C | Copy the output |
 | ⌘, | Open settings (Esc returns) |
-| Esc | Close palette → close output panel → close settings → hide window |
-| ⌥Space | Summon / hide the window (global) |
+| Esc | Cancel a tab rename → close palette → close output panel → close settings → hide window |
+| ⌥Space (Ctrl+Alt+Space on Windows) | Summon / hide the window (global) |
+
+Rename a tab by clicking the active tab's title: it becomes an inline field
+(Enter or clicking away commits, Esc cancels).
 
 ## Configuration
 
@@ -108,20 +128,70 @@ theme = "system"
 [ai]
 # "off" (default), "builtin", or "remote"
 provider = "off"
+# built-in: which catalogue model answers `ask` (see AI below). Classification
+# always uses the 0.5B regardless; an unknown or not-downloaded id falls back to it.
+builtin_ask_model = "qwen2.5-0.5b-instruct"
 # remote: any OpenAI-compatible server — oMLX, LM Studio, Ollama (use its /v1 path)
 remote_endpoint = "http://localhost:11434/v1"
 remote_model = "llama3.2"
 remote_api_key = ""   # optional, sent as a bearer token; stored in plaintext
+
+# Rebind any action; omit one to keep its default. A value is a single chord
+# string OR an array of them (bind several chords to one action). Tokens:
+# cmd (the platform primary — ⌘ on macOS, Ctrl elsewhere), ctrl (literal
+# Control everywhere), alt/option, shift, super/win, then a key (a-z, 0-9,
+# enter, space, tab, comma, "[", "]", minus, equals, f1-f12, …). Case- and
+# whitespace-insensitive; an invalid entry is ignored and its default kept.
+# The Settings UI writes a single chord; edit here to bind multiple.
+[keys]
+palette = ["cmd+k", "cmd+p"]
+save = "cmd+s"
+summon = "alt+space"   # per-OS default; Windows defaults to ctrl+alt+space
 ```
+
+Actions: `palette`, `primary` (the ⌘⏎ suggestion popup), `chip1`/`chip2`/`chip3`,
+`new_tab`, `close_tab`, `next_tab`, `prev_tab`, `copy_output`, `settings`,
+`save`, `save_as`, `undo`, `redo`, `summon`. If one chord is bound to two
+actions, the earlier one in that list wins; Settings flags the conflict.
+
+## Windows notes
+
+- **Summon hotkey** defaults to **Ctrl+Alt+Space**, not ⌥Space — Alt+Space is
+  Windows' system window menu, so shadowing it globally would be hostile. Rebind
+  it (Settings → Keyboard, or `summon` under `[keys]`) and it re-registers live.
+- **Chord hints** are rendered per-OS from the configured binding: Windows and
+  Linux show spelled-out text (`Ctrl+Shift+C`) where macOS shows glyphs (`⌘⇧C`),
+  on the tab bar, status bar, suggestion chips, palette, and settings alike.
+- **Building** uses the standard MSVC toolchain. The only C dependencies are
+  `ring` (TLS) and `onig` (syntax highlighting); both build with stock MSVC and
+  need nothing extra (no NASM, CMake, or LLVM).
+- **Built-in AI** runs on CPU on Windows (Metal acceleration is macOS-only); the
+  models still download and run fully offline.
+- **`shell.run`** invokes `%COMSPEC% /C <input>` (falling back to `cmd.exe`).
 
 ## AI (optional)
 
 Detection is heuristic-first and needs no AI. When enabled, a model ranks the
 best tool for fuzzy input the heuristics can't classify, and powers `tentakit ask`:
 
-- **Built-in** — downloads Qwen2.5-0.5B-Instruct (~470 MB, one time, from
-  Settings → AI) into the data directory and runs it locally via candle
-  (Metal on macOS, CPU elsewhere). Fully offline after the download.
+- **Built-in** — a fully local model run via candle (Metal on macOS, CPU
+  elsewhere), offline after the one-time download from Settings → AI → Built-in.
+  Three models are available, all downloaded into the data directory:
+
+  | Model | Download | RAM | For |
+  |---|---|---|---|
+  | Qwen2.5 0.5B Instruct | ~498 MB | ~1 GB | Tool suggestions (always) and the default `ask` |
+  | Qwen2.5 Coder 3B Instruct | ~2.1 GB | ~4 GB | Balanced `ask` — fine on CPU |
+  | Qwen2.5 Coder 7B Instruct | ~4.7 GB | ~8 GB | Best-quality `ask` — Apple Silicon recommended |
+
+  Tool suggestions always use the 0.5B — it's latency-critical, so it's never the
+  choice; free-form `ask` uses the model you select. Because suggestions depend on
+  it, downloading a 3B/7B ask model fetches the 0.5B first when it's missing (one
+  sequential download), so suggestions and your chosen ask model come up together.
+  The **Ask model** picker (Settings → AI → Built-in) only changes which model
+  answers `ask`; select any downloaded one, or set `builtin_ask_model` in
+  `config.toml`. An ask model you haven't downloaded falls back to the 0.5B; if the
+  0.5B itself is missing, Settings shows that suggestions are inactive with a one-click download.
 - **Remote** — any OpenAI-compatible `chat/completions` endpoint.
 
 AI suggestions are marked with an `AI` badge in the popup. When a suggestion
@@ -171,6 +241,9 @@ status-bar counts.
 | `TENTAKIT_INPUT=<text>` | Pre-load the active tab |
 | `TENTAKIT_RUN=<tool_id>` | Run a tool on the input after load |
 | `TENTAKIT_PALETTE=1` | Open the command palette |
+| `TENTAKIT_RENAME=1` | Open the active tab's inline rename input |
+| `TENTAKIT_SAVE_TO=<path>` | Save the active tab there at boot (stand-in for ⌘⇧S) |
+| `TENTAKIT_TEST_REMOTE=1` | Fire the Remote connection test at boot |
 | `TENTAKIT_SIZE=WxH` | Pin the window size (e.g. `760x480`) |
 | `TENTAKIT_TABS=N` | Seed N scratch tabs (exercises tab-bar overflow) |
 | `TENTAKIT_NO_HOTKEY=1` | Skip hotkey + tray registration (sandbox/CI safe) |

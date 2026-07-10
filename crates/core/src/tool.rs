@@ -10,6 +10,7 @@ pub enum Category {
     Generate,
     Crypto,
     Text,
+    System,
     Ai,
 }
 
@@ -21,6 +22,7 @@ impl Category {
             Category::Generate => "Generate",
             Category::Crypto => "Crypto / Certs",
             Category::Text => "Text / Data",
+            Category::System => "System",
             Category::Ai => "AI",
         }
     }
@@ -228,6 +230,13 @@ pub trait Tool: Send + Sync {
     }
     fn keywords(&self) -> &'static [&'static str] {
         &[]
+    }
+    /// Whether this tool is kept out of every AI path — the classifier's candidate
+    /// list and any AI-driven suggestion. A tool with real side effects (see
+    /// `shell.run`) opts out so the model can never route to it; it stays reachable
+    /// only where the user names it directly (palette, CLI).
+    fn ai_excluded(&self) -> bool {
+        false
     }
     fn params(&self) -> Vec<ParamSpec> {
         Vec::new()

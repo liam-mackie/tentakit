@@ -1,15 +1,18 @@
-//! A fully local model runner: loads the Qwen2.5-0.5B-Instruct GGUF with candle
-//! and answers/classifies with no network. Nothing loads until the first call,
-//! and nothing runs unless the user picked this provider and downloaded the
-//! files. Metal on macOS, CPU everywhere else.
+//! A fully local model runner backed by candle. Classification is pinned to the
+//! bundled Qwen2.5-0.5B (latency-critical); the free-form `ask` flow runs a
+//! model the caller selects from the catalogue, defaulting to the same 0.5B.
+//! Each model loads lazily and stays resident behind its own mutex, and nothing
+//! runs unless the user picked this provider and downloaded the files. Metal on
+//! macOS, CPU everywhere else.
 
-use super::{download::Asset, AiError, Provider, Suggestion};
+use super::catalog::{self, ModelSpec};
+use super::{download, AiError, Provider, Suggestion};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor, D};
 use candle_transformers::models::quantized_qwen2::ModelWeights;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use tokenizers::Tokenizer;
 
 /// The free-form `ask` path allows a longer (still bounded) reply.
@@ -30,11 +33,20 @@ const MIN_MARGIN: f32 = 0.06;
 /// the user turn (e.g. the router prompt).
 const SYSTEM: &str = "You are a concise assistant embedded in a developer toolkit.";
 
-/// A local model provider. Construction is cheap — the ~400MB model only loads
-/// on the first `ask`/`classify`, then stays resident behind the mutex.
+/// A local model provider. Construction is cheap — a model only loads on the
+/// first call that needs it, then stays resident behind its mutex. The classify
+/// and ask models are separate slots: when they are the same model (the default)
+/// they share one loaded copy; when the ask model is a Coder model, both can be
+/// resident at once.
 pub struct Builtin {
     models_dir: PathBuf,
-    engine: Mutex<Option<Engine>>,
+    /// The model that answers `ask`. Classification ignores this and always uses
+    /// [`catalog::CLASSIFIER`].
+    ask_spec: &'static ModelSpec,
+    classify_engine: Mutex<Option<Engine>>,
+    ask_engine: Mutex<Option<Engine>>,
+    /// Emits the "falling back to the small model" note at most once.
+    fallback_noted: Once,
 }
 
 struct Engine {
@@ -47,54 +59,105 @@ struct Engine {
 }
 
 impl Builtin {
+    /// Build a runner whose `ask` uses the default model (the bundled 0.5B).
+    /// Retained for the existing single-argument call sites.
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
-        Self { models_dir: models_dir.into(), engine: Mutex::new(None) }
+        Self::with_ask_model(models_dir, catalog::DEFAULT_ASK)
     }
 
-    /// True when both the model and tokenizer are present in `models_dir`, i.e.
-    /// the built-in provider can run without a download.
+    /// Build a runner whose `ask` uses `ask` (from the catalogue). Classification
+    /// is always the 0.5B regardless — enforced here, not trusted to the caller.
+    pub fn with_ask_model(models_dir: impl Into<PathBuf>, ask: &'static ModelSpec) -> Self {
+        Self {
+            models_dir: models_dir.into(),
+            ask_spec: ask,
+            classify_engine: Mutex::new(None),
+            ask_engine: Mutex::new(None),
+            fallback_noted: Once::new(),
+        }
+    }
+
+    /// True when the classifier (the bundled 0.5B) is present, i.e. the built-in
+    /// provider can classify — and `ask` can at least fall back — without a
+    /// download.
     pub fn is_ready(models_dir: impl AsRef<Path>) -> bool {
-        let dir = models_dir.as_ref();
-        dir.join(Asset::Model.filename()).is_file()
-            && dir.join(Asset::Tokenizer.filename()).is_file()
+        download::is_ready(catalog::CLASSIFIER, models_dir)
+    }
+
+    /// The model selected to answer `ask`.
+    pub fn ask_model(&self) -> &'static ModelSpec {
+        self.ask_spec
+    }
+
+    /// Whether the selected ask model's own files are present — honest state for
+    /// the UI. `false` means `ask` would fall back to the 0.5B (if that is
+    /// present) rather than run the selected model.
+    pub fn ask_ready(&self) -> bool {
+        download::is_ready(self.ask_spec, &self.models_dir)
     }
 
     /// Which device the loaded model is on ("Metal"/"CUDA"/"CPU"), or `None` if
-    /// nothing has been loaded yet.
+    /// nothing has been loaded yet. Both engines use the same device.
     pub fn device_label(&self) -> Option<&'static str> {
-        lock(&self.engine).as_ref().map(|e| e.device_label)
+        lock(&self.classify_engine)
+            .as_ref()
+            .map(|e| e.device_label)
+            .or_else(|| lock(&self.ask_engine).as_ref().map(|e| e.device_label))
     }
 
-    /// Combine prompt + input the way Ollama does and generate under the default
-    /// system turn.
-    fn run(&self, prompt: &str, input: &str, max_new: usize) -> Result<String, AiError> {
-        let user = if input.trim().is_empty() {
-            prompt.to_string()
-        } else {
-            format!("{prompt}\n\n---\n{input}")
-        };
-        self.run_templated(SYSTEM, &user, max_new)
-    }
-
-    /// Wrap an explicit system turn and user turn in the Qwen chat template,
-    /// load lazily, and generate. The template carries `system` as a real
-    /// system message, so an enriched ask keeps its guidance separate from the
-    /// content it reasons over.
-    fn run_templated(&self, system: &str, user: &str, max_new: usize) -> Result<String, AiError> {
-        let templated = chat_prompt(system, user);
-
-        let mut guard = lock(&self.engine);
-        if guard.is_none() {
-            *guard = Some(Engine::load(&self.models_dir)?);
+    /// The spec `ask` will actually use: the selected model if downloaded, else
+    /// the classifier as a fallback (with a one-time note), else an error.
+    fn effective_ask_spec(&self) -> Result<&'static ModelSpec, AiError> {
+        if download::is_ready(self.ask_spec, &self.models_dir) {
+            return Ok(self.ask_spec);
         }
-        let engine = guard.as_mut().expect("just loaded");
-        engine.generate(&templated, max_new)
+        if download::is_ready(catalog::CLASSIFIER, &self.models_dir) {
+            self.fallback_noted.call_once(|| {
+                eprintln!(
+                    "tentakit: ask model {:?} is not downloaded; falling back to {}",
+                    self.ask_spec.id, catalog::CLASSIFIER.id
+                );
+            });
+            return Ok(catalog::CLASSIFIER);
+        }
+        Err(AiError::ModelMissing)
+    }
+
+    /// Run a closure against a lazily-loaded engine for `spec`, held in `slot`.
+    fn with_engine<R>(
+        &self,
+        slot: &Mutex<Option<Engine>>,
+        spec: &ModelSpec,
+        f: impl FnOnce(&mut Engine) -> Result<R, AiError>,
+    ) -> Result<R, AiError> {
+        let mut guard = lock(slot);
+        if guard.is_none() {
+            *guard = Some(Engine::load(spec, &self.models_dir)?);
+        }
+        f(guard.as_mut().expect("just loaded"))
+    }
+
+    /// Generate under the effective ask model. When that resolves to the
+    /// classifier, the already-loaded classify engine is reused rather than
+    /// loading a second copy of the same weights.
+    fn generate_ask(&self, system: &str, user: &str) -> Result<String, AiError> {
+        let templated = chat_prompt(system, user);
+        let spec = self.effective_ask_spec()?;
+        let slot =
+            if spec.id == catalog::CLASSIFIER.id { &self.classify_engine } else { &self.ask_engine };
+        self.with_engine(slot, spec, |engine| engine.generate(&templated, MAX_ASK_TOKENS))
     }
 }
 
 impl Provider for Builtin {
     fn ask(&self, prompt: &str, input: &str) -> Result<String, AiError> {
-        self.run(prompt, input, MAX_ASK_TOKENS)
+        // Combine prompt + input the way Ollama does, under the default system.
+        let user = if input.trim().is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{prompt}\n\n---\n{input}")
+        };
+        self.generate_ask(SYSTEM, &user)
     }
 
     fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
@@ -102,7 +165,7 @@ impl Provider for Builtin {
         // always has a system turn.
         let system = if system.trim().is_empty() { SYSTEM } else { system };
         let user = super::ask_user_turn(context, question);
-        self.run_templated(system, &user, MAX_ASK_TOKENS)
+        self.generate_ask(system, &user)
     }
 
     fn classify(
@@ -113,22 +176,18 @@ impl Provider for Builtin {
         if tools.is_empty() {
             return Ok(Vec::new());
         }
-        let mut guard = lock(&self.engine);
-        if guard.is_none() {
-            *guard = Some(Engine::load(&self.models_dir)?);
-        }
-        let engine = guard.as_mut().expect("just loaded");
-        engine.classify_scored(input, tools)
+        // Classification always uses the pinned 0.5B, never the ask model.
+        self.with_engine(&self.classify_engine, catalog::CLASSIFIER, |engine| {
+            engine.classify_scored(input, tools)
+        })
     }
 }
 
 impl Engine {
-    fn load(dir: &Path) -> Result<Engine, AiError> {
-        let model_path = dir.join(Asset::Model.filename());
-        let tok_path = dir.join(Asset::Tokenizer.filename());
-        if !model_path.is_file() || !tok_path.is_file() {
+    fn load(spec: &ModelSpec, base: &Path) -> Result<Engine, AiError> {
+        let Some((model_path, tok_path)) = download::resolve(spec, base) else {
             return Err(AiError::ModelMissing);
-        }
+        };
 
         // Metal on macOS; CPU everywhere else (or if Metal init fails).
         let device = Device::new_metal(0).unwrap_or(Device::Cpu);
@@ -391,6 +450,34 @@ mod tests {
     fn device_label_none_before_load() {
         let b = Builtin::new(std::env::temp_dir().join("tentakit-nonexistent-models"));
         assert!(b.device_label().is_none());
+    }
+
+    #[test]
+    fn defaults_ask_to_the_bundled_model() {
+        let b = Builtin::new(std::env::temp_dir().join("tentakit-nonexistent-models"));
+        assert_eq!(b.ask_model().id, catalog::DEFAULT_ASK.id);
+        // With no files present the selected ask model is not ready.
+        assert!(!b.ask_ready());
+    }
+
+    #[test]
+    fn with_ask_model_records_the_selection() {
+        let b = Builtin::with_ask_model(
+            std::env::temp_dir().join("tentakit-nonexistent-models"),
+            &catalog::QWEN2_5_CODER_7B_INSTRUCT,
+        );
+        assert_eq!(b.ask_model().id, "qwen2.5-coder-7b-instruct");
+    }
+
+    #[test]
+    fn ask_errors_when_nothing_is_downloaded() {
+        // No files on disk: neither the selected 7B nor the 0.5B fallback exist,
+        // so ask surfaces ModelMissing rather than silently doing nothing.
+        let b = Builtin::with_ask_model(
+            std::env::temp_dir().join("tentakit-nonexistent-models-ask"),
+            &catalog::QWEN2_5_CODER_7B_INSTRUCT,
+        );
+        assert!(matches!(b.ask("hello", ""), Err(AiError::ModelMissing)));
     }
 
     #[test]

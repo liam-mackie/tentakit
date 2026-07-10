@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::keys::KeysConfig;
 use crate::theme::Mode;
 
 /// How the theme is chosen: follow the OS, or pin one.
@@ -52,6 +53,11 @@ pub enum AiProvider {
 pub struct AiConfig {
     #[serde(default)]
     pub provider: AiProvider,
+    /// Which catalogue model answers `ask` under the built-in provider. A
+    /// catalogue id (see `ModelSpec::by_id`); an unknown or not-downloaded id
+    /// degrades to the default at run time. Classification always uses the 0.5B.
+    #[serde(default = "default_builtin_ask_model")]
+    pub builtin_ask_model: String,
     #[serde(default = "default_remote_endpoint")]
     pub remote_endpoint: String,
     #[serde(default)]
@@ -72,10 +78,15 @@ fn default_remote_endpoint() -> String {
     "http://localhost:11434/v1".to_string()
 }
 
+fn default_builtin_ask_model() -> String {
+    tentakit_core::ai::catalog::DEFAULT_ASK.id.to_string()
+}
+
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: AiProvider::Off,
+            builtin_ask_model: default_builtin_ask_model(),
             remote_endpoint: default_remote_endpoint(),
             remote_model: String::new(),
             remote_api_key: String::new(),
@@ -105,6 +116,8 @@ pub struct Config {
     pub theme: ThemePref,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default, skip_serializing_if = "KeysConfig::is_empty")]
+    pub keys: KeysConfig,
 }
 
 impl Config {
@@ -236,20 +249,36 @@ mod tests {
                 theme: ThemePref::Light,
                 ai: AiConfig {
                     provider: AiProvider::Remote,
+                    builtin_ask_model: "qwen2.5-coder-3b-instruct".into(),
                     remote_endpoint: "http://box:9999/v1".into(),
                     remote_model: "mistral".into(),
                     remote_api_key: "sk-secret".into(),
                     ..AiConfig::default()
                 },
+                ..Config::default()
             };
             config.save();
 
             let read = Config::load();
             assert_eq!(read.theme, ThemePref::Light);
             assert_eq!(read.ai.provider, AiProvider::Remote);
+            assert_eq!(read.ai.builtin_ask_model, "qwen2.5-coder-3b-instruct");
             assert_eq!(read.ai.remote_endpoint, "http://box:9999/v1");
             assert_eq!(read.ai.remote_model, "mistral");
             assert_eq!(read.ai.remote_api_key, "sk-secret");
+        });
+    }
+
+    #[test]
+    fn builtin_ask_model_defaults_to_the_bundled_model() {
+        // Absent from an on-disk config, it resolves to the catalogue default
+        // (the 0.5B) rather than an empty string, so `ask` always has a model.
+        let dir = scratch("ask-model-default");
+        with_config_dir(&dir, || {
+            fs::write(dir.join("config.toml"), b"theme = \"dark\"\n[ai]\nprovider = \"builtin\"\n")
+                .unwrap();
+            let config = Config::load();
+            assert_eq!(config.ai.builtin_ask_model, "qwen2.5-0.5b-instruct");
         });
     }
 

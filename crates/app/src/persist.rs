@@ -27,6 +27,7 @@ pub struct RestoredTab {
     pub title: String,
     pub syntax: String,
     pub content: String,
+    pub saved_path: Option<String>,
 }
 
 /// The full restored session: the tabs in order and which one was active.
@@ -40,6 +41,7 @@ pub struct IndexEntry<'a> {
     pub id: u64,
     pub title: &'a str,
     pub syntax: &'a str,
+    pub saved_path: Option<&'a str>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,6 +57,8 @@ struct Entry {
     title: String,
     syntax: String,
     order: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saved_path: Option<String>,
 }
 
 /// The tab store, rooted at the data dir. When disabled every operation is a
@@ -125,6 +129,7 @@ impl TabStore {
                 id: e.id,
                 title: e.title,
                 syntax: e.syntax,
+                saved_path: e.saved_path,
             })
             .collect();
 
@@ -156,6 +161,7 @@ impl TabStore {
                     title: e.title.to_string(),
                     syntax: e.syntax.to_string(),
                     order,
+                    saved_path: e.saved_path.map(str::to_string),
                 })
                 .collect(),
         };
@@ -239,8 +245,13 @@ mod tests {
             store.write_index(
                 1,
                 &[
-                    IndexEntry { id: 10, title: "Scratch 1", syntax: "plain" },
-                    IndexEntry { id: 20, title: "Tokens", syntax: "json" },
+                    IndexEntry { id: 10, title: "Scratch 1", syntax: "plain", saved_path: None },
+                    IndexEntry {
+                        id: 20,
+                        title: "Tokens",
+                        syntax: "json",
+                        saved_path: Some("/tmp/tokens.json"),
+                    },
                 ],
             );
 
@@ -251,9 +262,11 @@ mod tests {
             assert_eq!(restored.tabs[0].title, "Scratch 1");
             assert_eq!(restored.tabs[0].syntax, "plain");
             assert_eq!(restored.tabs[0].content, "first buffer");
+            assert_eq!(restored.tabs[0].saved_path, None);
             assert_eq!(restored.tabs[1].id, 20);
             assert_eq!(restored.tabs[1].syntax, "json");
             assert_eq!(restored.tabs[1].content, "second\nbuffer");
+            assert_eq!(restored.tabs[1].saved_path.as_deref(), Some("/tmp/tokens.json"));
         });
     }
 
@@ -299,7 +312,7 @@ mod tests {
         with_data_dir(&dir, || {
             let store = TabStore::open(true);
             // Index references id 99 but its .txt was never written.
-            store.write_index(0, &[IndexEntry { id: 99, title: "Ghost", syntax: "plain" }]);
+            store.write_index(0, &[IndexEntry { id: 99, title: "Ghost", syntax: "plain", saved_path: None }]);
             let restored = TabStore::open(true).restore().unwrap();
             assert_eq!(restored.tabs.len(), 1);
             assert_eq!(restored.tabs[0].content, "");
@@ -312,7 +325,7 @@ mod tests {
         with_data_dir(&dir, || {
             let store = TabStore::open(false);
             store.write_tab(1, "should not land");
-            store.write_index(0, &[IndexEntry { id: 1, title: "x", syntax: "plain" }]);
+            store.write_index(0, &[IndexEntry { id: 1, title: "x", syntax: "plain", saved_path: None }]);
             assert!(store.restore().is_none());
             assert!(!dir.join(INDEX_FILE).exists());
             assert!(!dir.join(TABS_SUBDIR).exists());

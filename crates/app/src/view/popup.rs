@@ -11,6 +11,7 @@ use tentakit_core::RowStatus;
 
 use crate::app::{App, Candidate, CopyMark, Message, pad};
 use crate::icons::{self, icon};
+use crate::keys::{self, Action, Chord};
 use crate::theme::{self, Tokens};
 
 const CARD_W: f32 = 400.0;
@@ -56,7 +57,7 @@ fn header(app: &App, t: Tokens) -> Element<'static, Message> {
             let on = i == active;
             bar = bar.push(
                 button(
-                    text(format!("⌘{}", i + 1))
+                    text(app.hint(chip_action(i)))
                         .size(11.0)
                         .font(theme::mono())
                         .color(if on { t.on_accent } else { t.fg_muted }),
@@ -109,23 +110,6 @@ fn candidate_row(
 ) -> Element<'static, Message> {
     let copied_here = matches!(copied, Some((CopyMark::PopupRow(j), _)) if j == i);
 
-    let mut inner = Row::new().spacing(10.0).align_y(Vertical::Center).width(Length::Fill);
-    if let Some(key) = &c.key {
-        inner = inner.push(
-            container(text(key.clone()).size(12.0).color(t.fg_muted)).width(Length::Fixed(96.0)),
-        );
-    }
-    inner = inner.push(
-        text(truncate(&c.value, VALUE_MAX)).size(12.5).font(theme::mono()).color(status_color(t, c.status)),
-    );
-    inner = inner.push(Space::new().width(Length::Fill));
-
-    let body = button(inner)
-        .on_press(Message::PopupClickRow(i))
-        .width(Length::Fill)
-        .padding(pad(7.0, 10.0))
-        .style(theme::popup_row(t, selected));
-
     let copy = button(
         icon(if copied_here { icons::CHECK } else { icons::COPY }, 13.0)
             .color(if copied_here { t.success } else { t.fg_muted }),
@@ -134,7 +118,28 @@ fn candidate_row(
     .padding(pad(6.0, 7.0))
     .style(theme::icon_button(t));
 
-    row![body, copy].spacing(2.0).align_y(Vertical::Center).into()
+    // The copy button hugs the value (nested in the row body so the rest of the
+    // row still clicks through to replace) rather than floating at the card edge.
+    let value = text(truncate(&c.value, VALUE_MAX))
+        .size(12.5)
+        .font(theme::mono())
+        .color(status_color(t, c.status));
+
+    let mut inner = Row::new().spacing(10.0).align_y(Vertical::Center).width(Length::Fill);
+    if let Some(key) = &c.key {
+        inner = inner.push(
+            container(text(key.clone()).size(12.0).color(t.fg_muted)).width(Length::Fixed(96.0)),
+        );
+    }
+    inner = inner.push(row![value, copy].spacing(6.0).align_y(Vertical::Center));
+    inner = inner.push(Space::new().width(Length::Fill));
+
+    button(inner)
+        .on_press(Message::PopupClickRow(i))
+        .width(Length::Fill)
+        .padding(pad(7.0, 10.0))
+        .style(theme::popup_row(t, selected))
+        .into()
 }
 
 fn open_panel_row(t: Tokens, selected: bool) -> Element<'static, Message> {
@@ -155,14 +160,22 @@ fn open_panel_row(t: Tokens, selected: bool) -> Element<'static, Message> {
 }
 
 fn footer(t: Tokens) -> Element<'static, Message> {
-    container(
-        text("⏎ replace · ⇥ insert · ⌘c copy · esc")
-            .size(11.0)
-            .font(theme::mono())
-            .color(t.fg_faint),
-    )
-    .padding(pad(9.0, 14.0))
-    .into()
+    // The popup-internal keys are fixed, but still rendered through the one
+    // formatter so ⌘C reads "Ctrl+C" off macOS like every other hint.
+    let f = |s: &str| keys::format(Chord::parse(s).expect("fixed popup chord parses"));
+    let label = format!("{} replace · {} insert · {} copy · esc", f("enter"), f("tab"), f("cmd+c"));
+    container(text(label).size(11.0).font(theme::mono()).color(t.fg_faint))
+        .padding(pad(9.0, 14.0))
+        .into()
+}
+
+/// Maps popup slot `i` (0-based) to the suggestion chip action it fires.
+fn chip_action(i: usize) -> Action {
+    match i {
+        0 => Action::Chip1,
+        1 => Action::Chip2,
+        _ => Action::Chip3,
+    }
 }
 
 fn error(t: Tokens, err: &str) -> Element<'static, Message> {

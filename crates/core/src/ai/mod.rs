@@ -4,6 +4,7 @@
 //! and a `Remote` OpenAI-compatible server (covering Ollama's `/v1`, LM Studio,
 //! oMLX, vLLM, and hosted APIs).
 
+pub mod catalog;
 pub mod download;
 
 mod builtin;
@@ -11,6 +12,7 @@ mod context;
 mod remote;
 
 pub use builtin::Builtin;
+pub use catalog::{ModelSpec, Role};
 pub use context::{build_ask, now, AskRequest};
 pub use remote::{PingError, PingReport, Remote};
 
@@ -105,14 +107,21 @@ impl ProviderKind {
 /// `Option<ProviderConfig>`: `None` is "AI off", `Some(cfg)` an enabled provider.
 #[derive(Debug, Clone)]
 pub enum ProviderConfig {
+    /// Built-in provider with the default ask model (the bundled 0.5B).
     Builtin { models_dir: PathBuf },
+    /// Built-in provider with an explicitly selected ask model. `ask_model_id`
+    /// is a catalogue id (see [`ModelSpec::by_id`]); an unknown id degrades to
+    /// the default. Classification always uses the 0.5B regardless.
+    BuiltinAsk { models_dir: PathBuf, ask_model_id: String },
     Remote { base_url: String, model: String, api_key: Option<String> },
 }
 
 impl ProviderConfig {
     pub fn kind(&self) -> ProviderKind {
         match self {
-            ProviderConfig::Builtin { .. } => ProviderKind::Builtin,
+            ProviderConfig::Builtin { .. } | ProviderConfig::BuiltinAsk { .. } => {
+                ProviderKind::Builtin
+            }
             ProviderConfig::Remote { .. } => ProviderKind::Remote,
         }
     }
@@ -121,6 +130,9 @@ impl ProviderConfig {
     pub fn build(self) -> Box<dyn Provider> {
         match self {
             ProviderConfig::Builtin { models_dir } => Box::new(Builtin::new(models_dir)),
+            ProviderConfig::BuiltinAsk { models_dir, ask_model_id } => {
+                Box::new(Builtin::with_ask_model(models_dir, ModelSpec::by_id(&ask_model_id)))
+            }
             ProviderConfig::Remote { base_url, model, api_key } => {
                 Box::new(Remote::new(base_url, model, api_key))
             }
@@ -329,6 +341,13 @@ mod tests {
         let builtin = ProviderConfig::Builtin { models_dir: "/tmp/models".into() };
         assert_eq!(builtin.kind(), ProviderKind::Builtin);
         let _: Box<dyn Provider> = builtin.build();
+
+        let builtin_ask = ProviderConfig::BuiltinAsk {
+            models_dir: "/tmp/models".into(),
+            ask_model_id: "qwen2.5-coder-3b-instruct".into(),
+        };
+        assert_eq!(builtin_ask.kind(), ProviderKind::Builtin);
+        let _: Box<dyn Provider> = builtin_ask.build();
 
         let remote = ProviderConfig::Remote {
             base_url: "http://localhost:1234/v1".into(),

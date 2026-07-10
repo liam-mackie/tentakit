@@ -31,7 +31,8 @@ pub enum Command {
     Ask {
         /// The question or instruction
         prompt: Vec<String>,
-        /// Override the model (remote provider only)
+        /// Override the model — a catalogue id for the built-in provider, or the
+        /// server's model name for a remote one
         #[arg(long)]
         model: Option<String>,
     },
@@ -147,7 +148,13 @@ fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
                      Built-in and download it, then try again."
                 );
             }
-            ProviderConfig::Builtin { models_dir: dir }.build()
+            // The selected ask model, or a --model override; an unknown or
+            // not-downloaded id degrades to the 0.5B inside the runner.
+            let ask_model_id = model_override
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| config.ai.builtin_ask_model.clone());
+            ProviderConfig::BuiltinAsk { models_dir: dir, ask_model_id }.build()
         }
         AiProvider::Remote => {
             let model = model_override

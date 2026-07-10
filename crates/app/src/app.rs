@@ -6,12 +6,11 @@
 //! pasted text auto-detected into one-keypress suggestions. Views live in
 //! `crate::view`; colour lives in `crate::theme`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use global_hotkey::GlobalHotKeyManager;
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::operation;
@@ -20,13 +19,17 @@ use iced::{
     Background, Border, Color, Element, Length, Padding, Point, Shadow, Size, Subscription, Task,
     Theme, window,
 };
-use tentakit_core::ai::{Builtin, ProviderConfig, ProviderKind, Suggestion, download};
+use tentakit_core::ai::{
+    Builtin, ModelSpec, PingError, PingReport, ProviderConfig, ProviderKind, Remote, Suggestion,
+    build_ask, catalog, download, now as ai_now,
+};
 use tentakit_core::detect::{detect, extract_for_tool};
-use tentakit_core::{Category, Detection, Input, Output, ParamSpec, Params, Registry, RowStatus};
+use tentakit_core::{Detection, Input, Output, ParamSpec, Params, Registry, RowStatus};
 use tray_icon::TrayIcon;
 
 use crate::config::{self, AiProvider, Config, ThemePref};
 use crate::history::{EditKind, History, Snapshot};
+use crate::keys::{Action, Chord, Keymap};
 use crate::persist::{self, TabStore};
 use crate::theme::{self, Mode, Tokens};
 use crate::view;
@@ -42,6 +45,8 @@ pub(crate) const CORNER: f32 = if TRANSPARENT { 16.0 } else { 0.0 };
 const DETECT_DEBOUNCE: Duration = Duration::from_millis(250);
 /// How long the "Copied" confirmation stays up.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
+/// How long a transient status-bar flash (save confirmation / error) stays up.
+const FLASH_FOR: Duration = Duration::from_millis(2000);
 /// How long a dirty tab waits before autosaving.
 const AUTOSAVE_EVERY: Duration = Duration::from_secs(2);
 
@@ -141,9 +146,11 @@ fn worker_stream() -> impl iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Window focus/close plus the app keyboard map. `iced::keyboard::on_key_press`
-/// doesn't exist in 0.14, so global chords ride the same `listen_with` stream as
-/// window events. Precedence for Esc is resolved in [`App::update`].
+/// Window focus/close plus keyboard forwarding. `iced::keyboard::on_key_press`
+/// doesn't exist in 0.14, so key presses ride the same `listen_with` stream as
+/// window events. Every press is forwarded raw as [`Message::KeyChord`]; the
+/// keymap resolution, the fixed structural keys, and the settings recorder all
+/// live in [`App::on_key`], which needs `&mut self`.
 fn handle_event(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(window::Event::Focused) => Some(Message::FocusChanged(id, true)),
@@ -151,66 +158,57 @@ fn handle_event(event: iced::Event, _status: iced::event::Status, id: window::Id
         iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(id)),
         iced::Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
         iced::Event::Window(window::Event::Moved(point)) => Some(Message::WindowMoved(point)),
-        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match &key {
-            Key::Named(Named::Escape) => Some(Message::Escape),
-            // Arrow moves drive whichever list is open (popup or palette); the
-            // update router ignores them otherwise.
-            Key::Named(Named::ArrowUp) => Some(Message::PaletteMove(-1)),
-            Key::Named(Named::ArrowDown) => Some(Message::PaletteMove(1)),
-            // Enter / Tab drive the action popup when it owns the keyboard; the
-            // handlers are inert when it is closed, so the editor still inserts a
-            // newline or tab normally (it is made inert only while the popup is up).
-            Key::Named(Named::Enter) if !modifiers.command() => {
-                Some(Message::PopupAct(PopupAction::Replace))
-            }
-            Key::Named(Named::Tab) if !modifiers.control() => {
-                Some(Message::PopupAct(PopupAction::Insert))
-            }
-            _ => chord(&key, modifiers),
-        },
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Some(Message::KeyChord { key, modifiers })
+        }
         _ => None,
     }
 }
 
-/// Maps a modified key press to an app command, or `None` to leave it to the
-/// focused widget. `command()` is ⌘ on macOS, Ctrl elsewhere.
-fn chord(key: &Key, m: Modifiers) -> Option<Message> {
-    // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs on every platform.
-    if matches!(key, Key::Named(Named::Tab)) && m.control() {
-        return Some(if m.shift() { Message::PrevTab } else { Message::NextTab });
+/// Maps a rebindable [`Action`] to the message that carries it out, so a chord
+/// (or a settings click) drives exactly the same update path as before.
+fn action_message(action: Action) -> Message {
+    match action {
+        Action::Palette => Message::TogglePalette,
+        Action::Primary => Message::RunPrimary,
+        Action::Chip1 => Message::RunDetection(0),
+        Action::Chip2 => Message::RunDetection(1),
+        Action::Chip3 => Message::RunDetection(2),
+        Action::NewTab => Message::NewTab,
+        Action::CloseTab => Message::CloseActiveTab,
+        Action::NextTab => Message::NextTab,
+        Action::PrevTab => Message::PrevTab,
+        Action::CopyOutput => Message::CopyOutput,
+        Action::Settings => Message::OpenSettings,
+        Action::Save => Message::Save,
+        Action::SaveAs => Message::SaveAs,
+        Action::Undo => Message::Undo,
+        Action::Redo => Message::Redo,
+        Action::Summon => Message::Summon,
     }
-    if !m.command() {
-        return None;
-    }
-    if m.shift() {
-        return match key {
-            Key::Character(c) => match c.as_str() {
-                "]" => Some(Message::NextTab),
-                "[" => Some(Message::PrevTab),
-                "c" | "C" => Some(Message::CopyOutput),
-                "z" | "Z" => Some(Message::Redo),
-                _ => None,
-            },
-            _ => None,
-        };
-    }
-    if matches!(key, Key::Named(Named::Enter)) {
-        return Some(Message::RunPrimary);
-    }
+}
+
+/// The fixed structural keys, checked ahead of the keymap and never rebindable:
+/// Esc (its own precedence chain), the arrow moves for open lists, and the
+/// popup-internal ⏎/⇥/⌘C. Returns the message they emit, or `None` to fall
+/// through to keymap resolution.
+fn structural_key(key: &Key, m: Modifiers) -> Option<Message> {
     match key {
-        Key::Character(c) => match c.as_str() {
-            "k" => Some(Message::TogglePalette),
-            "t" => Some(Message::NewTab),
-            "w" => Some(Message::CloseActiveTab),
-            "z" | "Z" => Some(Message::Undo),
-            "," => Some(Message::OpenSettings),
-            // ⌘C copies the selected popup row's value; inert when it is closed.
-            "c" | "C" => Some(Message::PopupAct(PopupAction::Copy)),
-            "1" => Some(Message::RunDetection(0)),
-            "2" => Some(Message::RunDetection(1)),
-            "3" => Some(Message::RunDetection(2)),
-            _ => None,
-        },
+        Key::Named(Named::Escape) => Some(Message::Escape),
+        Key::Named(Named::ArrowUp) => Some(Message::PaletteMove(-1)),
+        Key::Named(Named::ArrowDown) => Some(Message::PaletteMove(1)),
+        // Enter / Tab drive the action popup when it owns the keyboard; the
+        // handlers are inert when it is closed, so the editor still inserts a
+        // newline or tab normally.
+        Key::Named(Named::Enter) if !m.command() => Some(Message::PopupAct(PopupAction::Replace)),
+        Key::Named(Named::Tab) if !m.control() => Some(Message::PopupAct(PopupAction::Insert)),
+        // ⌘C copies the selected popup row's value; inert when the popup is
+        // closed. Kept structural (not rebindable) as a popup-internal key.
+        Key::Character(c)
+            if m.command() && !m.shift() && c.eq_ignore_ascii_case("c") =>
+        {
+            Some(Message::PopupAct(PopupAction::Copy))
+        }
         _ => None,
     }
 }
@@ -273,6 +271,17 @@ impl Syntax {
         }
     }
 
+    /// The file extension a save dialog suggests for this syntax (no dot).
+    fn extension(self) -> &'static str {
+        match self {
+            Syntax::Plain => "txt",
+            Syntax::Markdown => "md",
+            Syntax::Json => "json",
+            Syntax::Rust => "rs",
+            Syntax::Shell => "sh",
+        }
+    }
+
     fn from_key(key: &str) -> Syntax {
         match key {
             "markdown" => Syntax::Markdown,
@@ -314,6 +323,9 @@ pub(crate) struct Tab {
     /// This tab's undo/redo timeline. Edits coalesce; conversions and popup
     /// commits record as atomic steps.
     pub history: History,
+    /// The file this tab was last saved to (⌘S / ⌘⇧S). Persisted in the tab
+    /// index so a plain ⌘S keeps writing to the same place after a restart.
+    pub saved_path: Option<PathBuf>,
 }
 
 impl Tab {
@@ -328,6 +340,7 @@ impl Tab {
             dirty: false,
             rev: 0,
             history: History::default(),
+            saved_path: None,
         }
     }
 
@@ -346,6 +359,7 @@ impl Tab {
             dirty: false,
             rev: 0,
             history: History::default(),
+            saved_path: None,
         }
     }
 
@@ -360,6 +374,7 @@ impl Tab {
             dirty: false,
             rev: 0,
             history: History::default(),
+            saved_path: tab.saved_path.map(PathBuf::from),
         }
     }
 }
@@ -445,6 +460,35 @@ pub(crate) enum CopyMark {
     Storage(usize),
 }
 
+/// An in-flight or completed Remote "Test" (a `Remote::ping`). The `id` fences
+/// stale worker results: a field edit drops the run (`None`) and a re-test bumps
+/// the id, so a late reply for an old test is ignored.
+struct PingRun {
+    id: u64,
+    state: PingState,
+}
+
+enum PingState {
+    Testing,
+    Done(PingReport),
+    Failed(String),
+}
+
+/// The Remote-test state the settings view renders, borrowed from [`PingRun`].
+pub(crate) enum RemoteTestState<'a> {
+    Idle,
+    Testing,
+    Ok { model: Option<&'a str>, millis: u128 },
+    Failed(&'a str),
+}
+
+/// A transient status-bar message and its tone. Cleared by the Tick machinery
+/// after [`FLASH_FOR`].
+pub(crate) enum FlashKind {
+    Info,
+    Danger,
+}
+
 /// The floating action popup anchored at the caret: which detection it is
 /// showing, which candidate row is selected, and the run it is presenting. The
 /// run lives here — NOT in the tab's panel slot — so dismissing the popup
@@ -464,14 +508,40 @@ pub(crate) struct Candidate {
     pub status: Option<RowStatus>,
 }
 
-/// An in-progress built-in model download the UI is reflecting. `cancel` lets
-/// the worker's progress callback stop reporting; `gen` fences stale events from
-/// a superseded run.
+/// An in-progress built-in model download sequence the UI is reflecting.
+/// `queue` is the models to fetch in order: length 1 for a plain download, or
+/// the classifier followed by the chosen ask model when an ask-model download
+/// auto-includes the 0.5B that powers tool suggestions. `index` is the leg
+/// currently transferring (so the picker shows the bar on the right row);
+/// `cancel` lets the worker's progress callback stop reporting and stops the
+/// whole sequence; `gen` fences stale events from a superseded leg or run.
 struct Download {
+    queue: Vec<&'static ModelSpec>,
+    index: usize,
     received: u64,
     total: Option<u64>,
     cancel: Arc<AtomicBool>,
     generation: u64,
+}
+
+impl Download {
+    /// The model currently transferring.
+    fn current(&self) -> &'static ModelSpec {
+        self.queue[self.index]
+    }
+
+    /// Move to the next leg, resetting the byte counters and adopting
+    /// `generation` for the fresh worker; returns the leg to start, or `None`
+    /// when the last leg is already done and the sequence is complete.
+    fn advance(&mut self, generation: u64) -> Option<&'static ModelSpec> {
+        (self.index + 1 < self.queue.len()).then(|| {
+            self.index += 1;
+            self.received = 0;
+            self.total = None;
+            self.generation = generation;
+            self.current()
+        })
+    }
 }
 
 /// A sticky AI classification, pinned to the tab + revision it was computed for,
@@ -564,6 +634,17 @@ pub(crate) struct App {
     pub(crate) popup: Option<Popup>,
     chip_dismiss: ChipDismiss,
 
+    /// The in-progress inline tab rename: the draft title for the active tab.
+    /// `Some` swaps the active tab's label for a focused text input.
+    pub(crate) rename: Option<String>,
+
+    /// The Remote-connection test and the next id to fence its worker result.
+    ping: Option<PingRun>,
+    next_ping_id: u64,
+
+    /// A transient status-bar flash (save confirmation / error), cleared on Tick.
+    pub(crate) status_flash: Option<(String, FlashKind, Instant)>,
+
     pub(crate) copied: Option<(CopyMark, Instant)>,
     pub(crate) hotkey_hint: bool,
 
@@ -577,8 +658,18 @@ pub(crate) struct App {
     initialized: bool,
     hotkeys_enabled: bool,
     bridge_tx: Option<mpsc::UnboundedSender<Bridge>>,
-    _hotkey: Option<GlobalHotKeyManager>,
+    hotkey: Option<crate::hotkey::Hotkey>,
+    /// The last summon-registration failure, surfaced in the settings row.
+    hotkey_error: Option<String>,
     _tray: Option<TrayIcon>,
+
+    /// The resolved keybinding table (config over defaults). Rebuilt on every
+    /// rebind so every chord and hint reflects the current config.
+    keymap: Keymap,
+    /// The action whose chord the settings Keyboard group is recording, if any.
+    /// While set, all normal chord handling is suspended and the next non-modifier
+    /// key press becomes the binding.
+    recording: Option<Action>,
 
     shot_path: Option<String>,
     shot_countdown: u8,
@@ -599,6 +690,18 @@ pub(crate) enum Message {
     CycleSyntax,
     Undo,
     Redo,
+
+    /// ⌘S: write to the tab's remembered file, else fall through to Save As.
+    Save,
+    /// ⌘⇧S: open the native save dialog.
+    SaveAs,
+    /// The dialog closed with a chosen path (`None` = cancelled).
+    SaveAsChosen(Option<PathBuf>),
+
+    /// Begin renaming the active tab inline.
+    StartRename,
+    RenameChanged(String),
+    RenameCommit,
 
     RunDetection(usize),
     RunPrimary,
@@ -633,10 +736,18 @@ pub(crate) enum Message {
     SetRemoteEndpoint(String),
     SetRemoteModel(String),
     SetRemoteApiKey(String),
+    /// Probe the configured Remote endpoint (the settings "Test" button).
+    TestRemote,
+    /// A background ping finished; applied only if it is still the current test.
+    RemoteTested { id: u64, result: Result<PingReport, String> },
     CopyStoragePath(usize),
-    DownloadModel,
+    /// Download a specific catalogue model (the classifier or an ask choice).
+    DownloadModel(&'static ModelSpec),
     CancelDownload,
-    RemoveModel,
+    /// Remove a specific catalogue model's files.
+    RemoveModel(&'static ModelSpec),
+    /// Select a downloaded catalogue model as the built-in `ask` model.
+    SelectAskModel(&'static ModelSpec),
     DownloadProgress { generation: u64, received: u64, total: Option<u64> },
     DownloadDone { generation: u64 },
     DownloadFailed { generation: u64, error: String },
@@ -645,6 +756,14 @@ pub(crate) enum Message {
     /// A background ask finished. Applied only if tab `tab_id` still holds a
     /// pending ask with this `id`; otherwise dropped (superseded or closed).
     AskAnswered { tab_id: u64, id: u64, result: Result<String, String> },
+
+    /// A raw key press from the event stream: resolved against the keymap (or the
+    /// fixed structural keys, or the settings recorder) in [`App::on_key`].
+    KeyChord { key: Key, modifiers: Modifiers },
+    /// Begin recording a new chord for `action` (a settings keycap click).
+    StartRecording(Action),
+    /// Revert `action` to its default binding (the per-row reset).
+    ResetKey(Action),
 
     WindowOpened(window::Id),
     WindowClosed(window::Id),
@@ -662,6 +781,7 @@ pub(crate) enum Message {
 /// Stable ids used to move focus programmatically.
 pub(crate) const PALETTE_ID: &str = "tentakit-palette";
 pub(crate) const EDITOR_ID: &str = "tentakit-editor";
+pub(crate) const RENAME_ID: &str = "tentakit-rename";
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -703,9 +823,24 @@ impl App {
         // the answer surface.
         let ask_boot = std::env::var("TENTAKIT_ASK").ok().filter(|q| !q.trim().is_empty());
         let popup_boot = std::env::var("TENTAKIT_POPUP").as_deref() == Ok("1");
-        // Kicks off the built-in model download at boot so the capture/dev
-        // harness can exercise the real download path without a button click.
+        // TENTAKIT_SAVE_TO=<path> saves the active tab there at boot (the deterministic
+        // stand-in for ⌘S, since the native dialog can't run headless); it exercises
+        // the save flow and its status-bar flash for the capture harness.
+        let save_boot = std::env::var("TENTAKIT_SAVE_TO").ok().filter(|p| !p.is_empty());
+        // TENTAKIT_RENAME=1 opens the active tab's inline rename input at boot.
+        let rename_boot = std::env::var("TENTAKIT_RENAME").as_deref() == Ok("1");
+        // TENTAKIT_RECORD=<action config key> arms the settings key recorder at
+        // boot (the headless stand-in for clicking a keycap), so the capture
+        // harness can grab the recording state.
+        let record_boot =
+            std::env::var("TENTAKIT_RECORD").ok().and_then(|k| Action::from_config_key(&k));
+        // Kicks off a built-in model download at boot so the capture/dev harness
+        // can exercise the real download path without a button click. TENTAKIT_DL=1
+        // fetches the classifier; TENTAKIT_DL_MODEL=<id> fetches a specific
+        // catalogue model, auto-including the classifier when it is missing — the
+        // way to drive the sequential "1/2 …" progress for real.
         let dl_boot = std::env::var("TENTAKIT_DL").as_deref() == Ok("1");
+        let dl_model_boot = std::env::var("TENTAKIT_DL_MODEL").ok().and_then(|id| ModelSpec::find(&id));
         let no_hotkey = std::env::var("TENTAKIT_NO_HOTKEY").as_deref() == Ok("1");
         let shot_path = std::env::var("TENTAKIT_SHOT").ok();
 
@@ -773,6 +908,8 @@ impl App {
         let win_size = settings.size;
         let (id, open) = window::open(settings);
 
+        let keymap = Keymap::resolve(&config.keys);
+
         let mut app = Self {
             mode,
             config,
@@ -807,6 +944,10 @@ impl App {
             palette_selected: 0,
             popup: None,
             chip_dismiss: ChipDismiss::default(),
+            rename: None,
+            ping: None,
+            next_ping_id: 0,
+            status_flash: None,
             copied: None,
             hotkey_hint: !no_hotkey,
             window: Some(id),
@@ -816,8 +957,11 @@ impl App {
             initialized: false,
             hotkeys_enabled: !no_hotkey,
             bridge_tx: BRIDGE_TX.get().cloned(),
-            _hotkey: None,
+            hotkey: None,
+            hotkey_error: None,
             _tray: None,
+            keymap,
+            recording: None,
             shot_path,
             shot_countdown,
             shot_fired: false,
@@ -833,8 +977,10 @@ impl App {
         if popup_boot && !app.detections.is_empty() {
             app.open_popup_for(0);
         }
-        if dl_boot {
-            app.start_download();
+        if let Some(spec) = dl_model_boot {
+            app.start_download(spec);
+        } else if dl_boot {
+            app.start_download(catalog::CLASSIFIER);
         }
         // A boot ask needs a usable provider; when AI is off or unready it is
         // silently skipped (the UI path routes to Settings instead).
@@ -843,11 +989,39 @@ impl App {
         {
             app.dispatch_ask(cfg, question.trim().to_string());
         }
+        // TENTAKIT_SAVE_TO saves the active tab at boot (a headless stand-in for
+        // ⌘⇧S): write, adopt the path, rename to the file stem, and flash — the
+        // capture harness exercises the save flow and its status-bar confirmation.
+        if let Some(dest) = save_boot {
+            let path = PathBuf::from(dest);
+            if app.write_active_to(&path) {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    app.tabs[app.active].title = stem.to_string();
+                }
+                app.tabs[app.active].saved_path = Some(path);
+            }
+        }
+        // TENTAKIT_RENAME opens the inline rename input on the active tab.
+        if rename_boot {
+            app.rename = Some(app.tabs[app.active].title.clone());
+        }
+        // TENTAKIT_RECORD arms the settings key recorder (view=settings shows it).
+        if let Some(action) = record_boot {
+            app.recording = Some(action);
+        }
+        // TENTAKIT_TEST_REMOTE=1 fires the Remote connection test at boot so the
+        // capture harness can grab a real result (pair with a Remote config).
+        if std::env::var("TENTAKIT_TEST_REMOTE").as_deref() == Ok("1") {
+            app.dispatch_ping();
+        }
         app.rebuild_palette();
 
         let mut tasks = vec![open.map(Message::WindowOpened)];
         if palette_open {
             tasks.push(operation::focus(PALETTE_ID));
+        }
+        if rename_boot {
+            tasks.push(operation::focus(RENAME_ID));
         }
         (app, Task::batch(tasks))
     }
@@ -870,7 +1044,11 @@ impl App {
         if self.hotkeys_enabled {
             subs.push(Subscription::run(bridge_stream));
         }
-        if self.detect_pending || self.copied.is_some() || self.needs_flush() {
+        if self.detect_pending
+            || self.copied.is_some()
+            || self.status_flash.is_some()
+            || self.needs_flush()
+        {
             subs.push(iced::time::every(Duration::from_millis(120)).map(|_| Message::Tick));
         }
         if self.shot_path.is_some() && !self.shot_fired {
@@ -882,6 +1060,13 @@ impl App {
     // --- update ---------------------------------------------------------
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Any interaction elsewhere commits an in-progress tab rename first, so
+        // clicking the editor, switching tabs, or firing a chord all settle the
+        // edit before doing their own thing. Esc (cancel) and the rename messages
+        // themselves are excluded — see [`ends_rename`].
+        if self.rename.is_some() && ends_rename(&message) {
+            self.commit_rename();
+        }
         match message {
             Message::TabEdited(action) => {
                 let paste = matches!(
@@ -978,6 +1163,45 @@ impl App {
                 if let Some(snap) = self.tabs[self.active].history.redo(current) {
                     self.restore_snapshot(snap);
                 }
+                Task::none()
+            }
+            Message::Save => {
+                // A remembered path saves silently in place, keeping the tab's
+                // (possibly renamed) title; an unsaved tab falls through to the dialog.
+                match self.tabs[self.active].saved_path.clone() {
+                    Some(path) => {
+                        self.write_active_to(&path);
+                        Task::none()
+                    }
+                    None => self.open_save_dialog(),
+                }
+            }
+            Message::SaveAs => self.open_save_dialog(),
+            Message::SaveAsChosen(Some(path)) => {
+                // A fresh path: write, adopt it, and rename the tab to the file stem.
+                if self.write_active_to(&path) {
+                    self.tabs[self.active].saved_path = Some(path.clone());
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        self.tabs[self.active].title = stem.to_string();
+                    }
+                    self.index_dirty = true;
+                    self.flush(true);
+                }
+                Task::none()
+            }
+            Message::SaveAsChosen(None) => Task::none(),
+            Message::StartRename => {
+                self.rename = Some(self.tabs[self.active].title.clone());
+                operation::focus(RENAME_ID)
+            }
+            Message::RenameChanged(value) => {
+                if let Some(draft) = &mut self.rename {
+                    *draft = value;
+                }
+                Task::none()
+            }
+            Message::RenameCommit => {
+                self.commit_rename();
                 Task::none()
             }
             Message::RunDetection(i) => {
@@ -1180,23 +1404,43 @@ impl App {
                 // A provider change re-opens the door to classifying the current
                 // buffer (or closes it); drop the dispatch guard so it re-fires.
                 self.ai_dispatched = None;
+                // A stale test result no longer describes the selected provider.
+                self.ping = None;
                 self.recompute_detections();
                 Task::none()
             }
             Message::SetRemoteEndpoint(value) => {
                 self.config.ai.remote_endpoint = value;
                 self.config.save();
+                self.ping = None;
                 Task::none()
             }
             Message::SetRemoteModel(value) => {
                 self.config.ai.remote_model = value;
                 self.config.save();
                 self.ai_dispatched = None;
+                self.ping = None;
                 Task::none()
             }
             Message::SetRemoteApiKey(value) => {
                 self.config.ai.remote_api_key = value;
                 self.config.save();
+                self.ping = None;
+                Task::none()
+            }
+            Message::TestRemote => {
+                self.dispatch_ping();
+                Task::none()
+            }
+            Message::RemoteTested { id, result } => {
+                // Drop a late reply that a re-test or a field edit has superseded.
+                if self.ping.as_ref().is_some_and(|p| p.id == id) {
+                    let state = match result {
+                        Ok(report) => PingState::Done(report),
+                        Err(message) => PingState::Failed(message),
+                    };
+                    self.ping = Some(PingRun { id, state });
+                }
                 Task::none()
             }
             Message::CopyStoragePath(i) => {
@@ -1204,15 +1448,17 @@ impl App {
                 self.copied = Some((CopyMark::Storage(i), Instant::now()));
                 iced::clipboard::write(path)
             }
-            Message::DownloadModel => {
-                self.start_download();
+            Message::DownloadModel(spec) => {
+                self.start_download(spec);
                 Task::none()
             }
             Message::CancelDownload => {
                 // The core downloader can't be stopped mid-stream (its progress
                 // callback returns `()`), so cancel means: stop reporting, drop
-                // the UI's view of it, and fence its eventual result by bumping
-                // the generation. The transfer finishes in the background.
+                // the UI's view of the whole sequence, and fence its eventual
+                // result by bumping the generation. The current leg finishes in
+                // the background; no queued leg starts (Done no longer matches,
+                // and there is no sequence left to advance).
                 if let Some(dl) = &self.download {
                     dl.cancel.store(true, Ordering::Relaxed);
                 }
@@ -1220,8 +1466,13 @@ impl App {
                 self.download_gen += 1;
                 Task::none()
             }
-            Message::RemoveModel => {
-                self.remove_model();
+            Message::RemoveModel(spec) => {
+                self.remove_model(spec);
+                Task::none()
+            }
+            Message::SelectAskModel(spec) => {
+                self.config.ai.builtin_ask_model = spec.id.to_string();
+                self.config.save();
                 Task::none()
             }
             Message::DownloadProgress { generation, received, total } => {
@@ -1235,12 +1486,29 @@ impl App {
             }
             Message::DownloadDone { generation } => {
                 if self.download.as_ref().is_some_and(|d| d.generation == generation) {
-                    self.download = None;
-                    self.download_error = None;
+                    // The leg that just finished may have been the classifier —
+                    // refresh readiness so the picker and the suggestions notice
+                    // update the instant it lands, even mid-sequence.
                     self.model_ready = Builtin::is_ready(&self.ai_models_dir);
-                    // The model can now answer the current buffer.
-                    self.ai_dispatched = None;
-                    self.recompute_detections();
+                    let more = self.download.as_ref().is_some_and(|d| d.index + 1 < d.queue.len());
+                    if more {
+                        // Start the next leg under a fresh generation, reusing
+                        // the sequence's cancel flag so one Cancel stops it all.
+                        self.download_gen += 1;
+                        let generation = self.download_gen;
+                        let (next, cancel) = {
+                            let dl = self.download.as_mut().expect("checked above");
+                            let next = dl.advance(generation).expect("more leg exists");
+                            (next, dl.cancel.clone())
+                        };
+                        self.spawn_download_worker(next, generation, cancel);
+                    } else {
+                        self.download = None;
+                        self.download_error = None;
+                        // The model can now answer the current buffer.
+                        self.ai_dispatched = None;
+                        self.recompute_detections();
+                    }
                 }
                 Task::none()
             }
@@ -1322,6 +1590,21 @@ impl App {
                 }
                 Task::none()
             }
+            Message::KeyChord { key, modifiers } => self.on_key(&key, modifiers),
+            Message::StartRecording(action) => {
+                self.recording = Some(action);
+                self.hotkey_error = None;
+                Task::none()
+            }
+            Message::ResetKey(action) => {
+                self.config.keys.reset(action);
+                self.config.save();
+                self.keymap = Keymap::resolve(&self.config.keys);
+                if action == Action::Summon {
+                    self.reregister_summon();
+                }
+                Task::none()
+            }
             Message::Summon => self.toggle(),
             Message::Escape => self.escape(),
             Message::Quit => {
@@ -1336,6 +1619,9 @@ impl App {
                 if self.copied.is_some_and(|(_, t)| t.elapsed() >= COPIED_FOR) {
                     self.copied = None;
                 }
+                if self.status_flash.as_ref().is_some_and(|(_, _, t)| t.elapsed() >= FLASH_FOR) {
+                    self.status_flash = None;
+                }
                 if self.needs_flush() && self.last_flush.elapsed() >= AUTOSAVE_EVERY {
                     self.flush(false);
                 }
@@ -1349,8 +1635,13 @@ impl App {
         }
     }
 
-    /// Esc precedence: popup → chip → palette → output panel → settings → hide.
+    /// Esc precedence: rename → popup → chip → palette → output panel → settings
+    /// → hide. Cancelling an in-progress rename comes first and reverts it.
     fn escape(&mut self) -> Task<Message> {
+        if self.rename.is_some() {
+            self.rename = None;
+            return Task::none();
+        }
         if self.popup.is_some() {
             self.popup = None;
             return Task::none();
@@ -1384,6 +1675,73 @@ impl App {
                 window::close(id)
             }
             None => Task::none(),
+        }
+    }
+
+    /// Route a raw key press. Recording a keybinding takes priority and suspends
+    /// all other handling; otherwise the fixed structural keys are tried, then
+    /// the keymap. A resolved action drives its usual message through `update`.
+    fn on_key(&mut self, key: &Key, mods: Modifiers) -> Task<Message> {
+        if self.recording.is_some() {
+            return self.record_key(key, mods);
+        }
+        if let Some(message) = structural_key(key, mods) {
+            return self.update(message);
+        }
+        match self.keymap.action_for(key, mods) {
+            Some(action) => self.update(action_message(action)),
+            None => Task::none(),
+        }
+    }
+
+    /// Capture a key press while the settings recorder is armed. Esc cancels
+    /// (without bubbling to the Esc chain); a bare modifier is ignored so the
+    /// recorder keeps waiting; any other key becomes the action's single binding.
+    fn record_key(&mut self, key: &Key, mods: Modifiers) -> Task<Message> {
+        if matches!(key, Key::Named(Named::Escape)) {
+            self.recording = None;
+            return Task::none();
+        }
+        let Some(action) = self.recording else { return Task::none() };
+        let Some(chord) = Chord::from_event(key, mods) else {
+            return Task::none();
+        };
+        self.recording = None;
+        self.rebind(action, chord);
+        Task::none()
+    }
+
+    /// Bind `action` to `chord`, persist, and rebuild the keymap. A summon rebind
+    /// registers the chord globally FIRST — on failure the old registration is
+    /// left in force, nothing is persisted, and the error surfaces in the row.
+    fn rebind(&mut self, action: Action, chord: Chord) {
+        if action == Action::Summon {
+            if let Some(hotkey) = self.hotkey.as_mut()
+                && let Err(err) = hotkey.set(chord)
+            {
+                self.hotkey_error = Some(err);
+                return;
+            }
+            self.hotkey_error = None;
+            self.hotkey_hint = self.hotkey.is_some();
+        }
+        self.config.keys.set(action, chord);
+        self.config.save();
+        self.keymap = Keymap::resolve(&self.config.keys);
+    }
+
+    /// Re-register the (freshly resolved) summon chord, e.g. after a reset back
+    /// to the default. Surfaces any failure but keeps the reset.
+    fn reregister_summon(&mut self) {
+        let Some(chord) = self.keymap.primary(Action::Summon) else { return };
+        if let Some(hotkey) = self.hotkey.as_mut() {
+            match hotkey.set(chord) {
+                Ok(()) => {
+                    self.hotkey_error = None;
+                    self.hotkey_hint = true;
+                }
+                Err(err) => self.hotkey_error = Some(err),
+            }
         }
     }
 
@@ -1460,9 +1818,13 @@ impl App {
     fn provider_config(&self) -> Option<ProviderConfig> {
         match self.config.ai.provider {
             AiProvider::Off => None,
-            AiProvider::Builtin => self
-                .model_ready
-                .then(|| ProviderConfig::Builtin { models_dir: self.ai_models_dir.clone() }),
+            // The classifier (0.5B) must be present for the built-in provider to
+            // work at all; `ask` then uses the selected model, falling back to
+            // the 0.5B inside the runner when the selection isn't downloaded.
+            AiProvider::Builtin => self.model_ready.then(|| ProviderConfig::BuiltinAsk {
+                models_dir: self.ai_models_dir.clone(),
+                ask_model_id: self.config.ai.builtin_ask_model.clone(),
+            }),
             AiProvider::Remote => {
                 let model = self.config.ai.remote_model.trim();
                 (!model.is_empty()).then(|| ProviderConfig::Remote {
@@ -1478,6 +1840,18 @@ impl App {
     /// the input is worth asking about. At most one dispatch per (tab, revision);
     /// the result arrives as [`Message::AiClassified`] and is staleness-checked.
     fn maybe_classify(&mut self) {
+        // Skip-classify guard: the built-in provider can only classify with its
+        // 0.5B on disk. When it is missing (e.g. only an ask model was
+        // downloaded), don't even spawn the worker — an expected missing-
+        // classifier state should be silent, not a once-per-boot stderr line
+        // from a classify that would only fail with ModelMissing.
+        if !provider_classifies(
+            self.config.ai.provider,
+            self.model_ready,
+            &self.config.ai.remote_model,
+        ) {
+            return;
+        }
         let Some(cfg) = self.provider_config() else { return };
         let key = (self.active_tab().id, self.active_tab().rev);
         if self.ai_dispatched == Some(key) {
@@ -1489,15 +1863,11 @@ impl App {
         }
         self.ai_dispatched = Some(key);
 
-        // Real transform tools only — the classifier shouldn't route to AI tools.
-        // Ids/names/descriptions are `&'static`, so the slice moves in freely.
-        let tools: Vec<(&'static str, &'static str, &'static str)> = self
-            .registry
-            .all()
-            .iter()
-            .filter(|t| t.category() != Category::Ai)
-            .map(|t| (t.id(), t.name(), t.description()))
-            .collect();
+        // Core decides the candidate list: it drops AI tools and any tool that
+        // opts out of AI (`shell.run`), so the classifier can never route to
+        // something with side effects. Ids/names/descriptions are `&'static`, so
+        // the slice moves into the worker freely.
+        let tools = self.registry.classifier_candidates();
         let (tab_id, rev) = key;
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
@@ -1517,6 +1887,11 @@ impl App {
     /// [`Detection`] wants and drops any tool that isn't in the catalogue.
     fn suggestion_to_detection(&self, s: &Suggestion) -> Option<Detection> {
         let tool = self.registry.get(&s.tool_id)?;
+        // Belt-and-braces: an AI-excluded tool (shell.run) never becomes a
+        // suggestion even if a model hallucinates its id back to us.
+        if tool.ai_excluded() {
+            return None;
+        }
         Some(Detection {
             label: tool.name().to_string(),
             action: "Run".to_string(),
@@ -1526,20 +1901,45 @@ impl App {
         })
     }
 
-    /// Kick off the built-in model download on a worker thread. Progress is
-    /// throttled to ~250ms and folded into a single climbing byte count across
-    /// the two files; terminal state comes back as Done/Failed.
-    fn start_download(&mut self) {
+    /// Kick off a catalogue model's download on a worker thread. Only one
+    /// sequence runs at a time (a click while another is in flight is ignored).
+    ///
+    /// Downloading an ask model auto-includes the 0.5B classifier as the first
+    /// leg when it is missing, so tool suggestions come up the moment the chosen
+    /// ask model does. The classifier on its own — or an ask model whose
+    /// classifier is already present — is a single-leg download.
+    fn start_download(&mut self, spec: &'static ModelSpec) {
         if self.download.is_some() {
             return;
         }
+        let queue = download_queue(spec, download::is_ready(catalog::CLASSIFIER, &self.ai_models_dir));
+
         self.download_gen += 1;
         let generation = self.download_gen;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.download =
-            Some(Download { received: 0, total: None, cancel: cancel.clone(), generation });
+        let first = queue[0];
+        self.download = Some(Download {
+            queue,
+            index: 0,
+            received: 0,
+            total: None,
+            cancel: cancel.clone(),
+            generation,
+        });
         self.download_error = None;
+        self.spawn_download_worker(first, generation, cancel);
+    }
 
+    /// Spawn the background transfer for one catalogue model. Progress is
+    /// throttled to ~250ms and folded into a single climbing byte count across
+    /// the model's two files; terminal state comes back as Done/Failed tagged
+    /// with `generation`, which the update path uses to fence a superseded leg.
+    fn spawn_download_worker(
+        &self,
+        spec: &'static ModelSpec,
+        generation: u64,
+        cancel: Arc<AtomicBool>,
+    ) {
         let dir = self.ai_models_dir.clone();
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
@@ -1550,7 +1950,7 @@ impl App {
             let last = Cell::new(Instant::now());
             let started = Cell::new(false);
 
-            let result = download::download_all(&dir, |asset, done, total| {
+            let result = download::download(spec, &dir, |asset, done, total| {
                 // Fold a finished asset's bytes into the running base so the
                 // combined figure only ever climbs across the two files.
                 if cur.get() != Some(asset) {
@@ -1596,15 +1996,11 @@ impl App {
         });
     }
 
-    /// Delete the built-in model files and refresh readiness.
-    fn remove_model(&mut self) {
-        for asset in [download::Asset::Model, download::Asset::Tokenizer] {
-            let path = self.ai_models_dir.join(asset.filename());
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => eprintln!("tentakit: could not remove {}: {e}", path.display()),
-            }
+    /// Delete a catalogue model's files (both the per-model directory and, for
+    /// the 0.5B, the legacy flat layout) and refresh readiness.
+    fn remove_model(&mut self, spec: &ModelSpec) {
+        if let Err(e) = download::remove(spec, &self.ai_models_dir) {
+            eprintln!("tentakit: could not remove {}: {e}", spec.id);
         }
         self.model_ready = Builtin::is_ready(&self.ai_models_dir);
         self.download_error = None;
@@ -1772,9 +2168,12 @@ impl App {
     }
 
     /// Run `question` about the active tab's context on a background thread, and
-    /// show the pending panel now. The context is the selection or whole buffer,
-    /// truncated to a bound. The 0.5B `ask` surface takes no token cap, so the
-    /// reply keeps the provider's own default length.
+    /// show the pending panel now. Core's [`build_ask`] owns the enrichment — the
+    /// system prompt plus pre-computed facts (the real time, a decoded token, the
+    /// tool list) built from the effective input (selection else buffer) — so the
+    /// UI and the CLI ask over exactly the same ground truth. The request is
+    /// assembled here (cheap, pure) and moved into the worker, which sends it via
+    /// `ask_with` so the guidance lands in a real system turn.
     fn dispatch_ask(&mut self, cfg: ProviderConfig, question: String) {
         let id = self.next_ask_id;
         self.next_ask_id += 1;
@@ -1783,7 +2182,7 @@ impl App {
             ProviderKind::Builtin => "Built-in",
             ProviderKind::Remote => "Remote",
         };
-        let context = ask_context(&self.input_text());
+        let request = build_ask(&self.input_text(), &self.registry, ai_now());
 
         self.tabs[self.active].output = None;
         self.tabs[self.active].ask =
@@ -1794,9 +2193,88 @@ impl App {
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
             let provider = cfg.build();
-            let result = provider.ask(&question, &context).map_err(|e| e.to_string());
+            let result = provider
+                .ask_with(&request.system, &question, &request.context)
+                .map_err(|e| e.to_string());
             if let Some(tx) = tx {
                 let _ = tx.unbounded_send(Message::AskAnswered { tab_id, id, result });
+            }
+        });
+    }
+
+    // --- save / rename --------------------------------------------------
+
+    /// Open the native save dialog off the event loop (the blocking variant would
+    /// stall the runtime). Defaults the file name to `<title>.<ext by syntax>`
+    /// and the directory to the tab's last save location's parent when known.
+    fn open_save_dialog(&self) -> Task<Message> {
+        let tab = self.active_tab();
+        let name = format!("{}.{}", tab.title.trim(), tab.syntax.extension());
+        let dir = tab.saved_path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let mut dialog = rfd::AsyncFileDialog::new().set_file_name(name);
+        if let Some(dir) = dir {
+            dialog = dialog.set_directory(dir);
+        }
+        Task::perform(
+            async move { dialog.save_file().await.map(|h| h.path().to_path_buf()) },
+            Message::SaveAsChosen,
+        )
+    }
+
+    /// Atomically write the active tab's content to `path`, flashing a
+    /// confirmation on success or a danger line on failure. Returns whether it
+    /// landed, so the Save-As caller only adopts a path it actually wrote.
+    fn write_active_to(&mut self, path: &Path) -> bool {
+        let content = self.tabs[self.active].content.text();
+        match config::atomic_write(path, content.as_bytes()) {
+            Ok(()) => {
+                self.flash(FlashKind::Info, format!("Saved {}", tilde(path)));
+                true
+            }
+            Err(e) => {
+                self.flash(FlashKind::Danger, format!("Couldn't save: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Raise a transient status-bar message.
+    fn flash(&mut self, kind: FlashKind, text: String) {
+        self.status_flash = Some((text, kind, Instant::now()));
+    }
+
+    /// Commit an in-progress rename: a non-empty trimmed draft becomes the title
+    /// (and is persisted); an empty draft reverts. A no-op when not renaming.
+    fn commit_rename(&mut self) {
+        let Some(draft) = self.rename.take() else { return };
+        let trimmed = draft.trim();
+        if !trimmed.is_empty() && trimmed != self.tabs[self.active].title {
+            self.tabs[self.active].title = trimmed.to_string();
+            self.index_dirty = true;
+            self.flush(true);
+        }
+    }
+
+    /// Probe the configured Remote endpoint on a worker thread. Bumps the test id
+    /// so a late reply from a previous test is dropped; a missing model (the
+    /// button is gated on it) makes this a no-op.
+    fn dispatch_ping(&mut self) {
+        let model = self.config.ai.remote_model.trim().to_string();
+        if model.is_empty() {
+            return;
+        }
+        let id = self.next_ping_id;
+        self.next_ping_id += 1;
+        let base = self.config.ai.remote_endpoint.clone();
+        let api_key = some_if_set(&self.config.ai.remote_api_key);
+        self.ping = Some(PingRun { id, state: PingState::Testing });
+
+        let tx = WORKER_TX.get().cloned();
+        std::thread::spawn(move || {
+            let remote = Remote::new(base, model, api_key);
+            let result = remote.ping().map_err(|e| ping_error_message(&e));
+            if let Some(tx) = tx {
+                let _ = tx.unbounded_send(Message::RemoteTested { id, result });
             }
         });
     }
@@ -1901,7 +2379,12 @@ impl App {
         let mut lines = Vec::new();
         for section in &out.sections {
             for row in &section.rows {
-                lines.push(format!("{}: {}", row.key, row.value));
+                // A keyless row (a shell output blob) copies as its bare value.
+                if row.key.is_empty() {
+                    lines.push(row.value.clone());
+                } else {
+                    lines.push(format!("{}: {}", row.key, row.value));
+                }
             }
         }
         Some(lines.join("\n"))
@@ -2136,13 +2619,23 @@ impl App {
             return;
         }
         let shot = self.shot_path.is_some();
-        if let Some(tx) = &self.bridge_tx {
-            self._hotkey = crate::hotkey::register(tx.clone());
+        if let Some(tx) = self.bridge_tx.clone() {
+            let mut hotkey = crate::hotkey::Hotkey::new(tx.clone());
+            if let Some(h) = hotkey.as_mut()
+                && let Some(chord) = self.keymap.primary(Action::Summon)
+                && let Err(err) = h.set(chord)
+            {
+                eprintln!("tentakit: could not register summon {}: {err}", self.keymap.hint(Action::Summon));
+                self.hotkey_error = Some(err);
+            }
+            self.hotkey = hotkey;
             if !shot {
-                self._tray = crate::tray::create(tx.clone());
+                self._tray = crate::tray::create(tx, self.keymap.hint(Action::Summon));
             }
         }
-        self.hotkey_hint = self._hotkey.is_some();
+        // The hint is honest: a hotkey manager that failed to register its chord
+        // (error set) is not active.
+        self.hotkey_hint = self.hotkey.is_some() && self.hotkey_error.is_none();
         if !shot {
             crate::platform::set_accessory_policy();
         }
@@ -2327,7 +2820,12 @@ impl App {
         let entries: Vec<persist::IndexEntry> = self
             .tabs
             .iter()
-            .map(|t| persist::IndexEntry { id: t.id, title: &t.title, syntax: t.syntax.key() })
+            .map(|t| persist::IndexEntry {
+                id: t.id,
+                title: &t.title,
+                syntax: t.syntax.key(),
+                saved_path: t.saved_path.as_deref().and_then(Path::to_str),
+            })
             .collect();
         self.persist.write_index(self.active, &entries);
     }
@@ -2347,6 +2845,37 @@ impl App {
     /// Whether the global summon hotkey is currently registered.
     pub(crate) fn hotkey_active(&self) -> bool {
         self.hotkey_hint
+    }
+
+    /// The last summon-registration failure, for the settings hotkey row.
+    pub(crate) fn hotkey_error(&self) -> Option<&str> {
+        self.hotkey_error.as_deref()
+    }
+
+    /// The formatted primary chord for an action, for a hint site.
+    pub(crate) fn hint(&self, action: Action) -> String {
+        self.keymap.hint(action)
+    }
+
+    /// The resolved keymap, for the editor's carve-out closure.
+    pub(crate) fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    /// The action the settings Keyboard group is currently recording, if any.
+    pub(crate) fn recording(&self) -> Option<Action> {
+        self.recording
+    }
+
+    /// Whether an action is left at its default binding (no config entry).
+    pub(crate) fn key_is_default(&self, action: Action) -> bool {
+        self.config.keys.is_default(action)
+    }
+
+    /// The conflicting action and whether THIS action's binding wins, if its
+    /// primary chord collides with another action's.
+    pub(crate) fn key_conflict(&self, action: Action) -> Option<(Action, bool)> {
+        self.keymap.conflict(action)
     }
 
     /// The config file path, for the settings storage rows.
@@ -2384,24 +2913,70 @@ impl App {
         &self.config.ai.remote_api_key
     }
 
-    /// Whether the built-in model is downloaded and ready to run.
-    pub(crate) fn model_ready(&self) -> bool {
+    /// Whether a specific catalogue model's files are present on disk.
+    pub(crate) fn model_downloaded(&self, spec: &ModelSpec) -> bool {
+        download::is_ready(spec, &self.ai_models_dir)
+    }
+
+    /// The catalogue id of the model currently selected to answer `ask`.
+    pub(crate) fn ask_model_id(&self) -> &str {
+        &self.config.ai.builtin_ask_model
+    }
+
+    /// `(received, total)` bytes while `spec` is the leg currently transferring,
+    /// so the picker draws the progress bar on the right row only.
+    pub(crate) fn download_in_flight(&self, spec: &ModelSpec) -> Option<(u64, Option<u64>)> {
+        self.download.as_ref().filter(|d| d.current().id == spec.id).map(|d| (d.received, d.total))
+    }
+
+    /// `(step, total)` for the active download: the 1-based index of the leg
+    /// currently transferring and how many legs the sequence has. `total > 1`
+    /// means an ask-model download that auto-included the classifier, so the
+    /// picker can label the leg ("1/2 Qwen2.5 0.5B — …").
+    pub(crate) fn download_step(&self) -> Option<(usize, usize)> {
+        self.download.as_ref().map(|d| (d.index + 1, d.queue.len()))
+    }
+
+    /// Whether `spec` is queued in the active sequence but not the leg currently
+    /// transferring — the picker shows a muted "Queued" state for it instead of a
+    /// second, misleading Download button.
+    pub(crate) fn download_queued(&self, spec: &ModelSpec) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|d| d.current().id != spec.id && d.queue.iter().any(|s| s.id == spec.id))
+    }
+
+    /// Whether the 0.5B classifier is present. This gates tool suggestions (and,
+    /// today, the whole built-in provider); the settings notice reads it.
+    pub(crate) fn classifier_ready(&self) -> bool {
         self.model_ready
     }
 
-    /// `(received, total)` bytes while a built-in download is in flight.
-    pub(crate) fn download_progress(&self) -> Option<(u64, Option<u64>)> {
-        self.download.as_ref().map(|d| (d.received, d.total))
+    /// Whether the classifier is on its way (transferring now or queued behind
+    /// another leg), so the "suggestions inactive" notice can stand down while
+    /// the download that fixes it is in flight.
+    pub(crate) fn classifier_downloading(&self) -> bool {
+        self.download_in_flight(catalog::CLASSIFIER).is_some()
+            || self.download_queued(catalog::CLASSIFIER)
     }
 
-    /// The last download failure, for the not-downloaded state's error line.
+    /// The last download failure, for the picker's error line.
     pub(crate) fn download_error(&self) -> Option<&str> {
         self.download_error.as_deref()
     }
 
-    /// The on-disk path of the built-in model file, for the ready-state row.
-    pub(crate) fn model_path_display(&self) -> String {
-        self.ai_models_dir.join(download::Asset::Model.filename()).display().to_string()
+    /// The Remote-connection test state, for the settings "Test" control.
+    pub(crate) fn remote_test_state(&self) -> RemoteTestState<'_> {
+        match &self.ping {
+            None => RemoteTestState::Idle,
+            Some(PingRun { state: PingState::Testing, .. }) => RemoteTestState::Testing,
+            Some(PingRun { state: PingState::Done(report), .. }) => {
+                RemoteTestState::Ok { model: report.model.as_deref(), millis: report.round_trip.as_millis() }
+            }
+            Some(PingRun { state: PingState::Failed(message), .. }) => {
+                RemoteTestState::Failed(message)
+            }
+        }
     }
 }
 
@@ -2437,20 +3012,29 @@ fn root_style(t: Tokens) -> impl Fn(&Theme) -> container::Style {
 /// The editor's key-binding hook. While the action popup owns the keyboard the
 /// editor is made inert (returns `None` for every key) so it can't insert a
 /// newline or tab beneath the popup; the subscription routes the popup's keys.
-/// Otherwise it defers to [`native_key_binding`].
+/// Any chord bound in the keymap is likewise refused here so it reaches the app
+/// rather than the text widget. Otherwise it defers to [`native_key_binding`].
 pub(crate) fn editor_key_binding(
     kp: text_editor::KeyPress,
     popup_open: bool,
+    keymap: &Keymap,
 ) -> Option<text_editor::Binding<Message>> {
     if popup_open {
+        return None;
+    }
+    // A configured chord must reach the app, not the editor — refuse to bind it
+    // so it flows through to the subscription. Matching is exact on modifiers,
+    // so an unmodified rebinding never intercepts ordinary typing.
+    if keymap.matches_any(&kp.key, kp.modifiers) {
         return None;
     }
     native_key_binding(kp)
 }
 
-/// Adds the macOS editing motions iced doesn't bind, and hands the app-level
-/// chords (⌘⏎, ⌘⇧C, ⌘⇧[/]) back to the subscription by refusing to bind them
-/// here — otherwise the editor would insert a newline or copy its own selection.
+/// Adds the macOS editing motions iced doesn't bind, and hands the fixed
+/// structural chords (⌘⏎, ⌘⇧<char>) back to the subscription by refusing to
+/// bind them here — otherwise the editor would insert a newline or copy its own
+/// selection. Rebindable chords are already carved out by [`editor_key_binding`].
 pub(crate) fn native_key_binding(
     kp: text_editor::KeyPress,
 ) -> Option<text_editor::Binding<Message>> {
@@ -2478,11 +3062,96 @@ pub(crate) fn native_key_binding(
     Binding::from_key_press(kp)
 }
 
+/// The legs of a download started for `spec`: the 0.5B classifier first when it
+/// is missing and `spec` is an ask model (so tool suggestions come up alongside
+/// the chosen ask model), then `spec` itself. A classifier download, or an ask
+/// model whose classifier is already present, is a single leg.
+fn download_queue(spec: &'static ModelSpec, classifier_ready: bool) -> Vec<&'static ModelSpec> {
+    let mut queue = Vec::new();
+    if spec.id != catalog::CLASSIFIER.id && !classifier_ready {
+        queue.push(catalog::CLASSIFIER);
+    }
+    queue.push(spec);
+    queue
+}
+
+/// Whether the selected provider is configured enough to classify — the
+/// skip-classify guard, extracted so it is unit-testable without an [`App`].
+/// Built-in needs its 0.5B classifier on disk; Remote needs a model name; Off
+/// never classifies. Kept in step with [`App::provider_config`]'s Some-ness for
+/// the classify path: a `false` here means `maybe_classify` spawns no worker.
+fn provider_classifies(provider: AiProvider, classifier_ready: bool, remote_model: &str) -> bool {
+    match provider {
+        AiProvider::Off => false,
+        AiProvider::Builtin => classifier_ready,
+        AiProvider::Remote => !remote_model.trim().is_empty(),
+    }
+}
+
 /// Trim `s` and return it as `Some` only when non-empty — used to turn an empty
 /// API-key field into "no key".
 fn some_if_set(s: &str) -> Option<String> {
     let t = s.trim();
     (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Whether a message represents the user acting somewhere other than the rename
+/// input, so an in-progress rename should commit first. The rename messages
+/// themselves, Esc (which cancels), and passive events (timers, window/focus
+/// changes, worker results) are excluded so they never disturb the edit.
+fn ends_rename(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::TabEdited(_)
+            | Message::NewTab
+            | Message::CloseActiveTab
+            | Message::SelectTab(_)
+            | Message::NextTab
+            | Message::PrevTab
+            | Message::CycleSyntax
+            | Message::RunDetection(_)
+            | Message::RunPrimary
+            | Message::RunTool(_)
+            | Message::OpenPopup(_)
+            | Message::TogglePalette
+            | Message::OpenSettings
+            | Message::CycleTheme
+            | Message::SetTheme(_)
+            | Message::DragWindow
+            | Message::CopyOutput
+            | Message::Save
+            | Message::SaveAs
+            | Message::Summon
+    )
+}
+
+/// A concise, human-readable reason a Remote test failed, for the settings
+/// result line — more direct than the underlying error's Display.
+fn ping_error_message(error: &PingError) -> String {
+    match error {
+        PingError::Connect => "connection refused — is the server running?".to_string(),
+        PingError::Timeout => "timed out — the server didn't respond".to_string(),
+        PingError::Unauthorized => "401 — check the API key".to_string(),
+        PingError::NotFound => "404 — endpoint or model not found".to_string(),
+        PingError::Http { status, .. } => format!("HTTP {status} — the server rejected the request"),
+        PingError::Parse(_) => "unexpected response — is this an OpenAI-compatible endpoint?".to_string(),
+        PingError::Transport(detail) => format!("request failed — {detail}"),
+    }
+}
+
+/// Abbreviate a path's home-directory prefix to `~` for a compact status line.
+fn tilde(path: &Path) -> String {
+    let full = path.display().to_string();
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        Some(home) => {
+            let home = home.to_string_lossy();
+            match full.strip_prefix(home.as_ref()) {
+                Some(rest) => format!("~{rest}"),
+                None => full,
+            }
+        }
+        None => full,
+    }
 }
 
 /// A whole-buffer undo snapshot of `content`: its text plus the caret's
@@ -2524,10 +3193,6 @@ fn is_classifiable(text: &str) -> bool {
     t.chars().count() > 8 && t.chars().any(|c| c.is_alphanumeric())
 }
 
-/// Longest context an ask sends with a question. Big enough for a real buffer,
-/// bounded so a huge paste can't blow up the prompt or latency.
-const ASK_CONTEXT_MAX: usize = 4000;
-
 /// The ask-mode entry/exit transition for a palette input edit. Given the
 /// current `(ask, current_query)` and the raw new field value `new`, returns the
 /// next `(ask, query)`.
@@ -2550,15 +3215,6 @@ fn ask_transition(ask: bool, current: &str, new: &str) -> (bool, String) {
         return (false, String::new());
     }
     (true, new.to_string())
-}
-
-/// The context an ask runs on: `text` truncated to [`ASK_CONTEXT_MAX`] chars,
-/// with a `[truncated]` note appended when it was cut.
-fn ask_context(text: &str) -> String {
-    match text.char_indices().nth(ASK_CONTEXT_MAX) {
-        Some((byte, _)) => format!("{}\n[truncated]", &text[..byte]),
-        None => text.to_string(),
-    }
 }
 
 /// Land a late ask result into a tab's ask slot, but only if it still holds the
@@ -2672,10 +3328,7 @@ mod tests {
         assert!(!ChipDismiss::default().suppressed(1, 0));
     }
 
-    use super::{
-        ASK_CONTEXT_MAX, AskRun, AskState, Popup, ToolRun, ask_context, ask_transition, land_ask,
-        take_popup_run,
-    };
+    use super::{AskRun, AskState, Popup, ToolRun, ask_transition, land_ask, take_popup_run};
     use tentakit_core::Params;
 
     #[test]
@@ -2756,21 +3409,6 @@ mod tests {
         assert!(matches!(&preexisting_panel, Some(r) if r.tool_id == "base64"));
     }
 
-    #[test]
-    fn ask_context_passes_short_text_through() {
-        let text = "a short buffer";
-        assert_eq!(ask_context(text), text);
-    }
-
-    #[test]
-    fn ask_context_truncates_with_note() {
-        let long = "x".repeat(ASK_CONTEXT_MAX + 100);
-        let out = ask_context(&long);
-        assert!(out.ends_with("\n[truncated]"));
-        // The kept prefix is exactly the bound; the whole oversized text is gone.
-        assert_eq!(out.chars().filter(|&c| c == 'x').count(), ASK_CONTEXT_MAX);
-    }
-
     fn pending(id: u64) -> Option<AskRun> {
         Some(AskRun { id, question: "q".into(), provider: "Built-in", state: AskState::Pending })
     }
@@ -2811,5 +3449,83 @@ mod tests {
         // Already resolved — a duplicate delivery doesn't overwrite it.
         assert!(!land_ask(&mut slot, 2, Ok("second".into())));
         assert!(matches!(slot, Some(AskRun { state: AskState::Done(ref a), .. }) if a == "first"));
+    }
+
+    // --- download sequence + skip-classify guard ------------------------
+
+    use super::{Download, download_queue, provider_classifies};
+    use crate::config::AiProvider;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tentakit_core::ai::{ModelSpec, catalog};
+
+    #[test]
+    fn classifier_download_is_a_single_leg() {
+        // Downloading the classifier never queues it twice, present or not.
+        assert_eq!(leg_ids(&download_queue(catalog::CLASSIFIER, false)), vec![catalog::CLASSIFIER.id]);
+        assert_eq!(download_queue(catalog::CLASSIFIER, true).len(), 1);
+    }
+
+    #[test]
+    fn ask_model_auto_includes_the_missing_classifier_first() {
+        let q = download_queue(&catalog::QWEN2_5_CODER_3B_INSTRUCT, false);
+        assert_eq!(
+            leg_ids(&q),
+            vec![catalog::CLASSIFIER.id, catalog::QWEN2_5_CODER_3B_INSTRUCT.id],
+            "the 0.5B leads so suggestions come up with the chosen ask model"
+        );
+    }
+
+    #[test]
+    fn ask_model_is_a_single_leg_when_classifier_present() {
+        let q = download_queue(&catalog::QWEN2_5_CODER_7B_INSTRUCT, true);
+        assert_eq!(leg_ids(&q), vec![catalog::QWEN2_5_CODER_7B_INSTRUCT.id]);
+    }
+
+    fn leg_ids(q: &[&'static ModelSpec]) -> Vec<&'static str> {
+        q.iter().map(|s| s.id).collect()
+    }
+
+    fn seq(queue: Vec<&'static ModelSpec>) -> Download {
+        Download {
+            queue,
+            index: 0,
+            received: 10,
+            total: Some(100),
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 1,
+        }
+    }
+
+    #[test]
+    fn advance_walks_the_queue_resetting_counters_then_stops() {
+        let mut dl = seq(vec![catalog::CLASSIFIER, &catalog::QWEN2_5_CODER_3B_INSTRUCT]);
+        assert_eq!(dl.current().id, catalog::CLASSIFIER.id);
+        let next = dl.advance(7).expect("a second leg to run");
+        assert_eq!(next.id, catalog::QWEN2_5_CODER_3B_INSTRUCT.id);
+        assert_eq!(dl.index, 1);
+        assert_eq!((dl.received, dl.total), (0, None), "each leg's counter starts fresh");
+        assert_eq!(dl.generation, 7, "the new leg adopts its own generation");
+        assert!(dl.advance(8).is_none(), "the last leg is done — the sequence is complete");
+        assert_eq!(dl.generation, 7, "a no-op advance leaves the generation alone");
+    }
+
+    #[test]
+    fn a_single_leg_sequence_has_nothing_to_advance_to() {
+        let mut dl = seq(vec![catalog::CLASSIFIER]);
+        assert!(dl.advance(2).is_none());
+    }
+
+    #[test]
+    fn skip_classify_guard_gates_each_provider() {
+        // Built-in dispatches a classify only with the 0.5B on disk — the guard
+        // that keeps a classifier-less state silent rather than erroring.
+        assert!(!provider_classifies(AiProvider::Builtin, false, ""));
+        assert!(provider_classifies(AiProvider::Builtin, true, ""));
+        // Remote is gated on a model name, independent of the classifier.
+        assert!(!provider_classifies(AiProvider::Remote, false, "   "));
+        assert!(provider_classifies(AiProvider::Remote, false, "llama3.2"));
+        // Off never classifies.
+        assert!(!provider_classifies(AiProvider::Off, true, "llama3.2"));
     }
 }

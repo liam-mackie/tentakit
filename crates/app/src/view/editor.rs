@@ -6,12 +6,15 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::LineHeight;
-use iced::widget::{Row, Space, button, container, mouse_area, row, scrollable, stack, text};
+use iced::widget::{
+    Row, Space, button, container, mouse_area, row, scrollable, stack, text, text_input,
+};
 use iced::{Element, Length, Padding, Point, Size};
 use tentakit_core::Detection;
 
-use crate::app::{App, EDITOR_ID, Message, editor_key_binding, highlight_theme, pad};
+use crate::app::{App, EDITOR_ID, Message, RENAME_ID, editor_key_binding, highlight_theme, pad};
 use crate::icons::{self, icon};
+use crate::keys::Action;
 use crate::theme::{self, Tokens};
 use crate::widget::text_editor;
 
@@ -48,12 +51,7 @@ pub fn tab_bar(app: &App, t: Tokens) -> Element<'_, Message> {
         .style(theme::icon_button(t));
 
     let hint = button(
-        row![
-            icon(icons::COMMAND, 12.0).color(t.fg_muted),
-            text("K").size(12.0).font(theme::mono()).color(t.fg_muted),
-        ]
-        .spacing(3)
-        .align_y(Vertical::Center),
+        text(app.hint(Action::Palette)).size(12.0).font(theme::mono()).color(t.fg_muted),
     )
     .on_press(Message::TogglePalette)
     .padding(pad(6.0, 10.0))
@@ -85,11 +83,26 @@ fn tab_item(app: &App, t: Tokens, i: usize) -> Element<'_, Message> {
     let tab = &app.tabs[i];
     let active = i == app.active;
 
-    let title_color = if active { t.fg } else { t.fg_muted };
-    let title = if active {
-        text(tab.title.clone()).size(13.0).font(theme::medium()).color(title_color)
-    } else {
-        text(tab.title.clone()).size(13.0).color(title_color)
+    // The active tab's title is one of three things: an inline rename input, a
+    // click-to-rename label, or (when inactive) a plain label. The input captures
+    // its own clicks; clicking the label starts a rename; the surrounding button
+    // still selects on a click that misses both.
+    let title: Element<'_, Message> = match (active, &app.rename) {
+        (true, Some(draft)) => text_input("", draft)
+            .id(RENAME_ID)
+            .on_input(Message::RenameChanged)
+            .on_submit(Message::RenameCommit)
+            .size(13.0)
+            .padding(pad(1.0, 6.0))
+            .width(Length::Fixed(132.0))
+            .style(theme::param_input(t))
+            .into(),
+        (true, None) => mouse_area(
+            text(tab.title.clone()).size(13.0).font(theme::medium()).color(t.fg),
+        )
+        .on_press(Message::StartRename)
+        .into(),
+        (false, _) => text(tab.title.clone()).size(13.0).color(t.fg_muted).into(),
     };
 
     let mut content = Row::new().spacing(8.0).align_y(Vertical::Center).push(
@@ -132,11 +145,12 @@ pub fn editor_area(app: &App, t: Tokens) -> Element<'_, Message> {
 pub fn editor(app: &App, t: Tokens) -> Element<'_, Message> {
     let tab = app.active_tab();
     let popup_open = app.popup.is_some();
+    let keymap = app.keymap();
     let base = text_editor(&tab.content)
         .id(EDITOR_ID)
         .placeholder("Paste or type — a JWT, some JSON, a URL, a timestamp…")
         .on_action(Message::TabEdited)
-        .key_binding(move |kp| editor_key_binding(kp, popup_open))
+        .key_binding(move |kp| editor_key_binding(kp, popup_open, keymap))
         .line_numbers(true)
         .font(theme::mono())
         .size(EDITOR_SIZE)
@@ -243,12 +257,7 @@ fn caret_chip<'a>(app: &'a App, t: Tokens, d: &'a Detection) -> Element<'a, Mess
     } else {
         format!("{} · {}", d.label, d.action)
     };
-    let keycap = row![
-        text("⌘").size(11.5).color(t.accent),
-        icon(icons::RETURN, 12.0).color(t.accent),
-    ]
-    .spacing(2)
-    .align_y(Vertical::Center);
+    let keycap = text(app.hint(Action::Primary)).size(11.5).font(theme::mono()).color(t.accent);
 
     button(
         row![

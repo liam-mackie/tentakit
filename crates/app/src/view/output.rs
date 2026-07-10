@@ -158,19 +158,32 @@ fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message
                 Some(RowStatus::Bad) => t.danger,
                 None => t.fg,
             };
-            let mut line = Row::new().spacing(12.0).align_y(Vertical::Center);
-            line = line.push(
-                container(text(r.key.clone()).size(12.0).color(t.fg_muted))
-                    .width(Length::Fixed(110.0)),
-            );
-            line = line.push(text(r.value.clone()).size(13.0).font(theme::mono()).color(value_color));
-            if let Some(note) = &r.note {
-                line = line.push(Space::new().width(Length::Fill));
-                line = line.push(text(note.clone()).size(11.5).color(t.fg_faint));
+            let value = text(r.value.clone()).size(13.0).font(theme::mono()).color(value_color);
+            let line: Element<'_, Message> = if r.key.is_empty() {
+                // A keyless blob (a shell stdout/stderr stream) fills the width and
+                // wraps; the copy button trails it at the top so it stays reachable.
+                row![value.width(Length::Fill), row_copy(t, flat, app.copied)]
+                    .spacing(6.0)
+                    .align_y(Vertical::Top)
+                    .into()
             } else {
+                // The copy button hugs the value so it reads as attached to that
+                // fact rather than floating at the panel edge; a note (when present)
+                // is pushed out to the right.
+                let mut line = Row::new().spacing(12.0).align_y(Vertical::Center);
+                line = line.push(
+                    container(text(r.key.clone()).size(12.0).color(t.fg_muted))
+                        .width(Length::Fixed(110.0)),
+                );
+                line = line.push(
+                    row![value, row_copy(t, flat, app.copied)].spacing(6.0).align_y(Vertical::Center),
+                );
                 line = line.push(Space::new().width(Length::Fill));
-            }
-            line = line.push(row_copy(t, flat, app.copied));
+                if let Some(note) = &r.note {
+                    line = line.push(text(note.clone()).size(11.5).color(t.fg_faint));
+                }
+                line.into()
+            };
             // A small left inset sets the rows in from their section label.
             block = block.push(container(line).padding(pad(0.0, 8.0)));
             flat += 1;

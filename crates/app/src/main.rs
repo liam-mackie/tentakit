@@ -4,6 +4,7 @@ mod config;
 mod history;
 mod hotkey;
 mod icons;
+mod keys;
 mod persist;
 mod platform;
 mod theme;

@@ -7,7 +7,7 @@
 
 use crate::detect::{detect, extract_for_tool};
 use crate::registry::Registry;
-use crate::tool::{Input, Params};
+use crate::tool::{Input, Output, Params, Row, RowStatus, Section};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 
 /// The system prompt and context block for one ask. A provider sends `system`
@@ -134,12 +134,75 @@ fn precompute(input: &str, registry: &Registry) -> Vec<(String, String)> {
 
         if let Some(output) = output {
             seen.push(det.tool_id);
-            let (body, truncated) = super::clip(output.body.trim(), MAX_PRECOMPUTED_CHARS);
-            let body = if truncated { format!("{body}\n[output truncated]") } else { body.to_string() };
-            out.push((tool.name().to_string(), body));
+            out.push((tool.name().to_string(), render_precomputed(&output)));
         }
     }
     out
+}
+
+/// Render a pre-computed tool output for the context block: the canonical body
+/// first, then a compact "facts" list drawn from any section rows carrying a
+/// humanised note or a status. Those notes hold what the raw body never spells
+/// out — a JWT's decoded `exp`/`iat` dates live only there — so without this the
+/// model sees `"exp": 1893456000` and has to guess the date it can't compute.
+/// Body first, facts after, total capped at [`MAX_PRECOMPUTED_CHARS`].
+fn render_precomputed(output: &Output) -> String {
+    let (body, truncated) = super::clip(output.body.trim(), MAX_PRECOMPUTED_CHARS);
+    let mut text = body.to_string();
+    if truncated {
+        text.push_str("\n[output truncated]");
+    }
+
+    let facts = section_facts(&output.sections);
+    let remaining = MAX_PRECOMPUTED_CHARS.saturating_sub(text.chars().count());
+    if !facts.is_empty() && remaining > 0 {
+        let (facts, facts_truncated) = super::clip(&facts, remaining);
+        text.push('\n');
+        text.push_str(facts);
+        if facts_truncated {
+            text.push_str("\n[facts truncated]");
+        }
+    }
+    text
+}
+
+/// A compact "Facts" block over every section row that carries a note or a
+/// status — one `- key: value (note, status-word)` line each. Empty when no row
+/// has either, so plain-body outputs get no trailing block.
+fn section_facts(sections: &[Section]) -> String {
+    let lines: Vec<String> =
+        sections.iter().flat_map(|s| &s.rows).filter_map(fact_line).collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("Facts:\n{}", lines.join("\n"))
+}
+
+/// One fact line, or `None` when the row has neither a note nor a status (its
+/// key/value already ride in the body). The note comes first, then the status
+/// word, comma-separated inside the parentheses.
+fn fact_line(row: &Row) -> Option<String> {
+    if row.note.is_none() && row.status.is_none() {
+        return None;
+    }
+    let mut extra: Vec<&str> = Vec::new();
+    if let Some(note) = &row.note {
+        extra.push(note);
+    }
+    if let Some(status) = row.status {
+        extra.push(status_word(status));
+    }
+    Some(format!("- {}: {} ({})", row.key, row.value, extra.join(", ")))
+}
+
+/// A one-word gloss for a row status, so the model reads a verdict alongside the
+/// note (a future-dated JWT `exp` is `valid`; an expired one `invalid`).
+fn status_word(status: RowStatus) -> &'static str {
+    match status {
+        RowStatus::Good => "valid",
+        RowStatus::Warn => "warning",
+        RowStatus::Bad => "invalid",
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +243,22 @@ mod tests {
         // A decoded claim must appear, not just the raw token.
         assert!(c.contains("John Doe"), "decoded claim missing: {c}");
         assert!(c.contains("\"sub\""));
+    }
+
+    #[test]
+    fn jwt_exp_date_reaches_the_context_via_facts() {
+        // Same claims plus exp = 1893456000 (2030-01-01). The humanised date lives
+        // only in the section row's note, so without the facts rendering the model
+        // would see the bare epoch and have to guess the date.
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyLCJleHAiOjE4OTM0NTYwMDB9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let c = build(jwt).context;
+        assert!(c.contains("Facts:"), "no facts block: {c}");
+        // The decoded expiry date must appear (the whole point of the fix).
+        assert!(c.contains("exp: 1893456000"), "exp fact line missing: {c}");
+        assert!(c.contains("2030-01-01"), "humanised exp date missing: {c}");
+        // A future exp is flagged valid; iat carries a relative-time note.
+        assert!(c.contains("valid"), "exp status word missing: {c}");
+        assert!(c.contains("iat: 1516239022"), "iat fact line missing: {c}");
     }
 
     #[test]

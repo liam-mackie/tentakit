@@ -27,6 +27,7 @@ pub const SUN: char = '\u{e178}';
 pub const MOON: char = '\u{e11e}';
 pub const MONITOR: char = '\u{e11d}';
 pub const RETURN: char = '\u{e0a1}'; // corner-down-left
+pub const ROTATE_CCW: char = '\u{e148}'; // reset a rebinding to its default
 pub const FILE_TEXT: char = '\u{e0cc}';
 pub const FILE_PLUS: char = '\u{e0c9}';
 pub const EXTERNAL: char = '\u{e0b9}'; // external-link
@@ -34,6 +35,10 @@ pub const DOWNLOAD: char = '\u{e0b2}';
 pub const TRASH: char = '\u{e18e}'; // trash-2
 pub const HARD_DRIVE: char = '\u{e0ed}';
 pub const CPU: char = '\u{e0a9}';
+pub const CIRCLE: char = '\u{e076}'; // unselected ask-model radio
+pub const CIRCLE_DOT: char = '\u{e345}'; // selected ask-model radio
+pub const ZAP: char = '\u{e1b4}';
+pub const TERMINAL: char = '\u{e181}';
 
 // Per-category palette glyphs.
 pub const ARROW_LEFT_RIGHT: char = '\u{e24a}'; // Encode / Decode

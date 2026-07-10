@@ -34,6 +34,41 @@ and the UI run exactly the same code.
   compose in a pipe.
 - **Light and dark** — follows the OS by default, or pin one.
 
+## Install
+
+Prebuilt archives for each platform are attached to every GitHub Release.
+
+### macOS
+
+Download `Tentakit-<version>-macos-universal.dmg`, open it, and drag
+**Tentakit** into Applications. The app is signed with a Developer ID and
+notarized by Apple with the ticket stapled to it, so it opens on a
+double-click — no Gatekeeper warning and no quarantine flag to clear.
+
+Prefer `tentakit` on your `PATH`? Take `tentakit-<version>-macos-universal.tar.gz`
+instead — a signed, universal CLI binary. Extract it anywhere on your `PATH`, or,
+if you also installed the app, symlink the bundled binary so both share one copy:
+
+```sh
+ln -s /Applications/Tentakit.app/Contents/MacOS/tentakit /usr/local/bin/tentakit
+```
+
+The tarball binary is signed but *not* stapled, so Gatekeeper verifies its
+notarization online the first time it runs (needs a network connection once).
+Only an **unsigned** build — a local `cargo build`, or a tarball from a release
+cut without signing secrets — is quarantined on download; clear it once with
+`xattr -d com.apple.quarantine <path>`, or right-click → Open the first time.
+
+### Linux
+
+Download `tentakit-<version>-linux-x86_64.tar.gz`, extract, and put `tentakit`
+on your `PATH`. The tray icon needs GTK3 and an appindicator library at runtime
+(present on most desktops).
+
+### Windows
+
+Download `tentakit-<version>-windows-x86_64.zip` and extract `tentakit.exe`.
+
 ## Build and run
 
 ```sh
@@ -223,6 +258,31 @@ crates/
 
 Gates: `cargo clippy --workspace --all-targets -- -D warnings` clean, and
 `cargo test --workspace` green.
+
+### Release engineering
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds the macOS
+(universal), Linux, and Windows artifacts and attaches them to a GitHub Release
+with checksums. The macOS job signs and notarizes when these repository secrets
+are present, and falls back to an unsigned build when they aren't (tag builds
+never hard-fail on missing credentials):
+
+- `MACOS_CERTIFICATE` — base64 of the Developer ID Application `.p12`
+- `MACOS_CERTIFICATE_PASSWORD` — its export password
+- `MACOS_SIGNING_IDENTITY` — the identity name, e.g. `Developer ID Application: You (TEAMID)`
+- notarization — *either* an App Store Connect API key (`NOTARY_KEY` holding the
+  `.p8` contents, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`) *or* an Apple ID
+  (`NOTARY_APPLE_ID`, `NOTARY_PASSWORD` app-specific, `NOTARY_TEAM_ID`)
+
+`scripts/package-macos.sh <version>` runs the exact same pipeline locally, e.g.
+`./scripts/package-macos.sh v0.1.0`. It reads `MACOS_SIGNING_IDENTITY` and one of
+the notarization flows from the environment — the two above, or a local
+`notarytool store-credentials` keychain profile named in `NOTARY_PROFILE`. With
+no signing identity set it produces an unsigned `.dmg` + `.tar.gz`, and
+`PACKAGE_DRY_RUN=1 ./scripts/package-macos.sh v0.1.0` prints the exact
+codesign/notarytool commands without running them. The icon is generated from
+`assets/macos/make-icon.swift`; rerun `scripts/make-icns.sh` after editing it to
+refresh `Tentakit-1024.png` and `Tentakit.icns`.
 
 ### Screenshot harness
 

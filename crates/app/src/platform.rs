@@ -5,6 +5,10 @@
 //! window) to the front, which a hotkey-summoned window needs since the app
 //! isn't the one the user just clicked.
 
+// The packaged .app declares `LSUIElement` in its Info.plist, so a bundled
+// launch is already accessory (no Dock icon, no launch flash) before this runs.
+// This call still matters for unbundled runs — `cargo run`, the bare CLI binary
+// launched as a UI — where there's no Info.plist to set the policy.
 #[cfg(target_os = "macos")]
 pub fn set_accessory_policy() {
     use objc2::MainThreadMarker;

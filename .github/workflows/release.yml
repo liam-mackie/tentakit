@@ -42,7 +42,7 @@ jobs:
       NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
       NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install targets
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Import signing certificate
@@ -78,7 +78,7 @@ jobs:
         run: |
           [ -n "${KEYCHAIN_PATH:-}" ] && security delete-keychain "$KEYCHAIN_PATH" || true
           [ -n "${NOTARY_KEY_FILE:-}" ] && rm -f "$NOTARY_KEY_FILE" || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos
           path: |
@@ -90,7 +90,7 @@ jobs:
     # 22.04 for an older glibc floor — binaries run on anything newer.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install system build deps (GTK/appindicator for the tray, xdo for menus, xkb)
         run: |
           sudo apt-get update
@@ -104,7 +104,7 @@ jobs:
           mkdir -p dist
           cp target/release/tentakit dist/
           tar -C dist -czf "tentakit-${VERSION}-linux-x86_64.tar.gz" tentakit
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           path: tentakit-*.tar.gz
@@ -113,7 +113,7 @@ jobs:
     name: Windows (x86_64)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build
         run: cargo build --release
       - name: Package
@@ -121,7 +121,7 @@ jobs:
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: Compress-Archive -Path target/release/tentakit.exe -DestinationPath "tentakit-$env:VERSION-windows-x86_64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: tentakit-*.zip
@@ -134,7 +134,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -142,7 +142,7 @@ jobs:
         run: |
           cd artifacts
           sha256sum * > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           generate_release_notes: true
@@ -150,9 +150,10 @@ jobs:
             ### Install
 
             **macOS** — open `Tentakit-*-macos-universal.dmg` and drag Tentakit
-            into Applications (signed + notarized; opens on a double-click). For
-            `tentakit` on your PATH, use `tentakit-*-macos-universal.tar.gz`
-            (a signed universal binary).
+            into Applications (signed, and normally notarized — if Gatekeeper
+            objects on first launch, right-click → Open once). For `tentakit`
+            on your PATH, use `tentakit-*-macos-universal.tar.gz` (a signed
+            universal binary).
 
             **Linux** — extract `tentakit-*-linux-x86_64.tar.gz` and put `tentakit`
             on your PATH; the tray icon needs GTK3 and an appindicator library at

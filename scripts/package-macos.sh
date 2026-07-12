@@ -100,7 +100,9 @@ elif [[ -n "${NOTARY_APPLE_ID:-}" && -n "${NOTARY_PASSWORD:-}" && -n "${NOTARY_T
   notary_ready=1; notary_flow="Apple ID ($NOTARY_APPLE_ID)"
 fi
 
-# Submit for notarization, wait, fail loudly on rejection, then staple.
+# Submit for notarization, wait, then staple. Failures are loud but NON-FATAL
+# by default so an Apple-service hiccup never blocks a release — the artifact
+# ships signed-but-unnotarized. Set NOTARY_STRICT=1 to make failures fatal.
 notarize() { # <submit_path> <staple_path> <label>
   local submit="$1" staple="$2" label="$3"
   if [[ "$notary_ready" != "1" ]]; then
@@ -116,7 +118,8 @@ notarize() { # <submit_path> <staple_path> <label>
   local out sid
   if ! out="$(xcrun notarytool submit "$submit" "${notary_args[@]}" --wait 2>&1)"; then
     echo "$out" >&2
-    die "notarytool submit failed for $label"
+    notary_failed "notarytool submit failed for $label"
+    return 0
   fi
   echo "$out"
   sid="$(awk '/^ *id:/{print $2; exit}' <<<"$out")"
@@ -127,11 +130,22 @@ notarize() { # <submit_path> <staple_path> <label>
       warn "Fetching the notarization log:"
       xcrun notarytool log "$sid" "${notary_args[@]}" >&2 || true
     fi
-    die "Notarization rejected for $label"
+    notary_failed "notarization rejected for $label"
+    return 0
   fi
   ok "notarization Accepted: $label (submission id: ${sid:-unknown})"
   xcrun stapler staple "$staple"
   ok "staple OK: $label"
+}
+
+# Loud, greppable failure banner; fatal only under NOTARY_STRICT=1.
+notary_failed() {
+  warn "== notarization FAILED: $1 =="
+  if [[ "${NOTARY_STRICT:-0}" == "1" ]]; then
+    die "NOTARY_STRICT=1 — treating notarization failure as fatal"
+  fi
+  warn "== continuing WITHOUT notarization — artifact will be signed but not stapled =="
+  warn "== users may need to right-click -> Open on first launch =="
 }
 
 # --- summary ----------------------------------------------------------------

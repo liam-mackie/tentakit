@@ -605,13 +605,6 @@ impl Focus {
     }
 }
 
-impl<Highlighter: text::Highlighter> State<Highlighter> {
-    /// Returns whether the [`TextEditor`] is currently focused or not.
-    pub fn is_focused(&self) -> bool {
-        self.focus.is_some()
-    }
-}
-
 impl<Highlighter: text::Highlighter> operation::Focusable
     for State<Highlighter>
 {

@@ -64,14 +64,6 @@ pub struct AiConfig {
     pub remote_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub remote_api_key: String,
-
-    // Ollama-era keys, read once for migration and never written back. An old
-    // config predates the provider picker, so its endpoint/model fold into the
-    // remote settings while the provider stays Off — AI still never auto-runs.
-    #[serde(default, skip_serializing)]
-    endpoint: Option<String>,
-    #[serde(default, skip_serializing)]
-    model: Option<String>,
 }
 
 fn default_remote_endpoint() -> String {
@@ -90,22 +82,6 @@ impl Default for AiConfig {
             remote_endpoint: default_remote_endpoint(),
             remote_model: String::new(),
             remote_api_key: String::new(),
-            endpoint: None,
-            model: None,
-        }
-    }
-}
-
-impl AiConfig {
-    /// Fold any legacy `endpoint`/`model` keys into the remote settings. Only old
-    /// files carry them (new writes never emit the keys), so their presence is a
-    /// reliable "migrate me" signal.
-    fn migrate_legacy(&mut self) {
-        if let Some(endpoint) = self.endpoint.take() {
-            self.remote_endpoint = endpoint;
-        }
-        if let Some(model) = self.model.take() {
-            self.remote_model = model;
         }
     }
 }
@@ -136,10 +112,7 @@ impl Config {
             }
         };
         match toml::from_str::<Config>(&text) {
-            Ok(mut config) => {
-                config.ai.migrate_legacy();
-                config
-            }
+            Ok(config) => config,
             Err(e) => {
                 eprintln!("tentakit: config is invalid ({e}); using defaults");
                 Config::default()
@@ -178,8 +151,6 @@ pub fn resolve_mode(pref: ThemePref) -> Mode {
         },
     }
 }
-
-// --- paths --------------------------------------------------------------
 
 fn project_dirs() -> Option<ProjectDirs> {
     ProjectDirs::from("com", "octopus", "tentakit")
@@ -253,7 +224,6 @@ mod tests {
                     remote_endpoint: "http://box:9999/v1".into(),
                     remote_model: "mistral".into(),
                     remote_api_key: "sk-secret".into(),
-                    ..AiConfig::default()
                 },
                 ..Config::default()
             };
@@ -333,25 +303,6 @@ mod tests {
             // [ai] absent entirely -> provider off, remote fields fall back.
             assert_eq!(config.ai.provider, AiProvider::Off);
             assert_eq!(config.ai.remote_endpoint, "http://localhost:11434/v1");
-        });
-    }
-
-    #[test]
-    fn legacy_ollama_keys_migrate_to_remote_settings() {
-        let dir = scratch("legacy");
-        with_config_dir(&dir, || {
-            // A pre-picker config with only the old [ai] endpoint/model keys.
-            fs::write(
-                dir.join("config.toml"),
-                b"theme = \"dark\"\n[ai]\nendpoint = \"http://box:11434\"\nmodel = \"llama3.2\"\n",
-            )
-            .unwrap();
-            let config = Config::load();
-            // Provider stays off (the user must opt in), but the old values are
-            // preserved as the remote settings rather than lost or erroring.
-            assert_eq!(config.ai.provider, AiProvider::Off);
-            assert_eq!(config.ai.remote_endpoint, "http://box:11434");
-            assert_eq!(config.ai.remote_model, "llama3.2");
         });
     }
 

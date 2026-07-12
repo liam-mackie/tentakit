@@ -33,18 +33,13 @@ pub struct ModelSpec {
     /// Stable id: stored in config (`builtin_ask_model = "…"`) and used as the
     /// per-model directory name on disk. Never changes once shipped.
     pub id: &'static str,
-    /// Human label for the settings picker.
     pub label: &'static str,
-    /// HuggingFace repo holding the GGUF weights.
     pub hf_repo: &'static str,
-    /// GGUF filename within [`hf_repo`](ModelSpec::hf_repo).
     pub gguf_file: &'static str,
     /// HuggingFace repo holding `tokenizer.json` — the `-GGUF` repos don't ship
     /// one, so the tokenizer comes from the base instruct repo.
     pub tokenizer_repo: &'static str,
-    /// Rough total download size (weights + tokenizer), for a UI estimate.
     pub approx_download_bytes: u64,
-    /// Rough resident memory once loaded — advisory, to back a UI hint.
     pub min_ram_bytes: u64,
     /// One line describing the trade-off, shown under the label.
     pub blurb: &'static str,
@@ -132,27 +127,22 @@ impl ModelSpec {
         CATALOG.iter().filter(|spec| spec.role == Role::Ask || spec.id == DEFAULT_ASK.id)
     }
 
-    /// This model's directory under the shared models `base` dir.
     pub fn dir(&self, base: impl AsRef<Path>) -> PathBuf {
         base.as_ref().join(self.id)
     }
 
-    /// Canonical path to the GGUF weights for this model under `base`.
     pub fn model_path(&self, base: impl AsRef<Path>) -> PathBuf {
         self.dir(base).join(MODEL_FILE)
     }
 
-    /// Canonical path to the tokenizer for this model under `base`.
     pub fn tokenizer_path(&self, base: impl AsRef<Path>) -> PathBuf {
         self.dir(base).join(TOKENIZER_FILE)
     }
 
-    /// Download URL for the GGUF weights.
     pub fn gguf_url(&self) -> String {
         format!("https://huggingface.co/{}/resolve/main/{}", self.hf_repo, self.gguf_file)
     }
 
-    /// Download URL for the tokenizer.
     pub fn tokenizer_url(&self) -> String {
         format!("https://huggingface.co/{}/resolve/main/tokenizer.json", self.tokenizer_repo)
     }

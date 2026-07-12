@@ -156,8 +156,6 @@ info "notarization: $([[ $notary_ready == 1 ]] && echo "yes — $notary_flow" ||
 info "dry-run:      $([[ $DRY_RUN == 1 ]] && echo 'yes — nothing will be executed' || echo 'no')"
 [[ $SIGNED == 0 ]] && warn "Building an UNSIGNED app — Gatekeeper will block it without a right-click → Open."
 
-# --- 1. build universal binary ---------------------------------------------
-
 step "Building release binaries (aarch64 + x86_64)"
 run rustup target add aarch64-apple-darwin x86_64-apple-darwin
 run cargo build --release --target aarch64-apple-darwin
@@ -170,8 +168,6 @@ run lipo -create \
   "$repo/target/x86_64-apple-darwin/release/tentakit" \
   -output "$UNIVERSAL"
 run lipo -info "$UNIVERSAL"
-
-# --- 2. assemble the .app bundle -------------------------------------------
 
 if [[ ! -f "$macos/Tentakit.icns" ]]; then
   step "Icon $macos/Tentakit.icns missing — regenerating"
@@ -187,8 +183,6 @@ run cp "$macos/Tentakit.icns" "$APP/Contents/Resources/Tentakit.icns"
 write_plist "$APP/Contents/Info.plist"
 run plutil -lint "$APP/Contents/Info.plist"
 
-# --- 3. sign ----------------------------------------------------------------
-
 if [[ $SIGNED == 1 ]]; then
   step "Signing $APP_NAME.app"
   # Single Mach-O executable inside the bundle — no --deep required.
@@ -196,8 +190,6 @@ if [[ $SIGNED == 1 ]]; then
   run codesign --verify --strict --verbose=2 "$APP"
   ok "codesign OK: $APP_NAME.app"
 fi
-
-# --- 4. notarize + staple the app (needs a signed, hardened bundle) --------
 
 if [[ $SIGNED == 1 && $notary_ready == 1 ]]; then
   step "Zipping app for notarization"
@@ -208,8 +200,6 @@ if [[ $SIGNED == 1 && $notary_ready == 1 ]]; then
 elif [[ $SIGNED == 1 ]]; then
   warn "Signed but no notarization creds — the .app is signed but not notarized."
 fi
-
-# --- 5. build, sign, notarize the DMG --------------------------------------
 
 step "Building DMG (staple happens after the app is notarized)"
 staging="$(mktemp -d)"
@@ -228,8 +218,6 @@ fi
 if [[ $SIGNED == 1 && $notary_ready == 1 ]]; then
   notarize "$DMG" "$DMG" "$(basename "$DMG")"
 fi
-
-# --- 6. sign + package the bare CLI binary ---------------------------------
 
 if [[ $SIGNED == 1 ]]; then
   step "Signing bare CLI binary"

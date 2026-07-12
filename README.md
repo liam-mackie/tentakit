@@ -166,7 +166,7 @@ provider = "off"
 # built-in: which catalogue model answers `ask` (see AI below). Classification
 # always uses the 0.5B regardless; an unknown or not-downloaded id falls back to it.
 builtin_ask_model = "qwen2.5-0.5b-instruct"
-# remote: any OpenAI-compatible server — oMLX, LM Studio, Ollama (use its /v1 path)
+# remote: any OpenAI-compatible server — oMLX, LM Studio
 remote_endpoint = "http://localhost:11434/v1"
 remote_model = "llama3.2"
 remote_api_key = ""   # optional, sent as a bearer token; stored in plaintext

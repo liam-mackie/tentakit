@@ -6,6 +6,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Column, Space, button, container, row, scrollable, text, text_input};
 use iced::{Element, Length, Padding};
 
+use super::divider;
 use crate::app::{App, AskAvail, Message, PALETTE_ID, PaletteRow, pad, plural};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
@@ -188,10 +189,8 @@ fn category_glyph(category: &str) -> char {
         "Encode / Decode" => icons::ARROW_LEFT_RIGHT,
         "Format / Validate" => icons::BRACES,
         "Generate" => icons::DICES,
-        "Crypto / Certs" => icons::SHIELD,
         "Text / Data" => icons::TYPE,
         "System" => icons::TERMINAL,
-        "AI" => icons::BOT,
         _ => icons::COMMAND,
     }
 }
@@ -222,13 +221,5 @@ fn palette_row<'a>(t: Tokens, r: &'a PaletteRow, selected: bool) -> Element<'a, 
 fn overline(t: Tokens, label: &str) -> Element<'static, Message> {
     container(text(label.to_string()).size(10.5).font(theme::semibold()).color(t.fg_faint))
         .padding(pad(8.0, 10.0))
-        .into()
-}
-
-fn divider(t: Tokens) -> Element<'static, Message> {
-    container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(theme::divider(t))
         .into()
 }

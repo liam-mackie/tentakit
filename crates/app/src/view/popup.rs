@@ -6,9 +6,9 @@
 
 use iced::alignment::Vertical;
 use iced::widget::{Column, Row, Space, button, column, container, row, text};
-use iced::{Color, Element, Length};
-use tentakit_core::RowStatus;
+use iced::{Element, Length};
 
+use super::{divider, error_banner, status_color, truncate};
 use crate::app::{App, Candidate, CopyMark, Message, pad};
 use crate::icons::{self, icon};
 use crate::keys::{self, Action, Chord};
@@ -19,7 +19,9 @@ const VALUE_MAX: usize = 48;
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     let body = match app.popup_error() {
-        Some(err) => error(t, &err),
+        Some(err) => container(error_banner(t, "Couldn't run this tool", &err))
+            .padding(pad(8.0, 10.0))
+            .into(),
         None => rows(app, t),
     };
 
@@ -175,56 +177,5 @@ fn chip_action(i: usize) -> Action {
         0 => Action::Chip1,
         1 => Action::Chip2,
         _ => Action::Chip3,
-    }
-}
-
-fn error(t: Tokens, err: &str) -> Element<'static, Message> {
-    container(
-        container(
-            row![
-                icon(icons::TRIANGLE_ALERT, 15.0).color(t.danger),
-                column![
-                    text("Couldn't run this tool").size(12.5).font(theme::semibold()).color(t.danger),
-                    text(err.to_string()).size(12.0).color(t.fg_muted),
-                ]
-                .spacing(3.0),
-            ]
-            .spacing(10.0)
-            .align_y(Vertical::Top),
-        )
-        .width(Length::Fill)
-        .padding(pad(12.0, 14.0))
-        .style(theme::danger_banner(t)),
-    )
-    .padding(pad(8.0, 10.0))
-    .into()
-}
-
-fn divider(t: Tokens) -> Element<'static, Message> {
-    container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(theme::divider(t))
-        .into()
-}
-
-fn status_color(t: Tokens, status: Option<RowStatus>) -> Color {
-    match status {
-        Some(RowStatus::Good) => t.success,
-        Some(RowStatus::Warn) => t.warning,
-        Some(RowStatus::Bad) => t.danger,
-        None => t.fg,
-    }
-}
-
-/// Truncates a value to `max` characters for the row preview; the full value is
-/// always used when the row is acted on.
-fn truncate(s: &str, max: usize) -> String {
-    let clean: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
-    if clean.chars().count() > max {
-        let head: String = clean.chars().take(max.saturating_sub(1)).collect();
-        format!("{head}…")
-    } else {
-        clean
     }
 }

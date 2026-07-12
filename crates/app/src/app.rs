@@ -1057,8 +1057,6 @@ impl App {
         Subscription::batch(subs)
     }
 
-    // --- update ---------------------------------------------------------
-
     fn update(&mut self, message: Message) -> Task<Message> {
         // Any interaction elsewhere commits an in-progress tab rename first, so
         // clicking the editor, switching tabs, or firing a chord all settle the
@@ -2083,8 +2081,6 @@ impl App {
         self.palette_open = false;
     }
 
-    // --- ask AI ---------------------------------------------------------
-
     /// Whether the palette is in ask mode. Backed by an explicit flag now, not a
     /// `?` prefix on the query text (the `?` is consumed into a badge on entry).
     pub(crate) fn palette_ask_mode(&self) -> bool {
@@ -2093,7 +2089,7 @@ impl App {
 
     /// The trimmed question in ask mode — the whole query, since the `?` prefix
     /// no longer lives in the text.
-    pub(crate) fn palette_ask_question(&self) -> &str {
+    fn palette_ask_question(&self) -> &str {
         self.palette_query.trim()
     }
 
@@ -2201,8 +2197,6 @@ impl App {
             }
         });
     }
-
-    // --- save / rename --------------------------------------------------
 
     /// Open the native save dialog off the event loop (the blocking variant would
     /// stall the runtime). Defaults the file name to `<title>.<ext by syntax>`
@@ -2402,8 +2396,6 @@ impl App {
         let out = self.tabs[self.active].output.as_ref()?.outcome.as_ref().ok()?;
         out.sections.iter().flat_map(|s| s.rows.iter()).nth(i).map(|r| r.value.clone())
     }
-
-    // --- caret action popup ---------------------------------------------
 
     /// Runs detection `i`'s tool and opens (or reselects) the popup on it. The run
     /// lives in the popup, not the panel slot, so dismissing discards it and a
@@ -2689,8 +2681,6 @@ impl App {
         }))
     }
 
-    // --- view -----------------------------------------------------------
-
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let t = theme::tokens(self.mode);
 
@@ -2769,8 +2759,6 @@ impl App {
         .into()
     }
 
-    // --- persistence ----------------------------------------------------
-
     fn fresh_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -2829,8 +2817,6 @@ impl App {
             .collect();
         self.persist.write_index(self.active, &entries);
     }
-
-    // --- accessors for view modules -------------------------------------
 
     pub(crate) fn active_tab(&self) -> &Tab {
         &self.tabs[self.active]
@@ -2894,8 +2880,6 @@ impl App {
             root.display().to_string()
         }
     }
-
-    // --- AI settings accessors ------------------------------------------
 
     pub(crate) fn ai_provider(&self) -> AiProvider {
         self.config.ai.provider
@@ -2980,8 +2964,6 @@ impl App {
     }
 }
 
-// --- free helpers -------------------------------------------------------
-
 pub(crate) fn pad(v: f32, h: f32) -> Padding {
     Padding { top: v, right: h, bottom: v, left: h }
 }
@@ -3035,7 +3017,7 @@ pub(crate) fn editor_key_binding(
 /// structural chords (⌘⏎, ⌘⇧<char>) back to the subscription by refusing to
 /// bind them here — otherwise the editor would insert a newline or copy its own
 /// selection. Rebindable chords are already carved out by [`editor_key_binding`].
-pub(crate) fn native_key_binding(
+fn native_key_binding(
     kp: text_editor::KeyPress,
 ) -> Option<text_editor::Binding<Message>> {
     use text_editor::{Binding, Motion};
@@ -3450,8 +3432,6 @@ mod tests {
         assert!(!land_ask(&mut slot, 2, Ok("second".into())));
         assert!(matches!(slot, Some(AskRun { state: AskState::Done(ref a), .. }) if a == "first"));
     }
-
-    // --- download sequence + skip-classify guard ------------------------
 
     use super::{Download, download_queue, provider_classifies};
     use crate::config::AiProvider;

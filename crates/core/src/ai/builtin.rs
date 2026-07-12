@@ -53,18 +53,11 @@ struct Engine {
     model: ModelWeights,
     tokenizer: Tokenizer,
     device: Device,
-    device_label: &'static str,
     /// Token ids that end generation (`<|im_end|>`, `<|endoftext|>`).
     eos: Vec<u32>,
 }
 
 impl Builtin {
-    /// Build a runner whose `ask` uses the default model (the bundled 0.5B).
-    /// Retained for the existing single-argument call sites.
-    pub fn new(models_dir: impl Into<PathBuf>) -> Self {
-        Self::with_ask_model(models_dir, catalog::DEFAULT_ASK)
-    }
-
     /// Build a runner whose `ask` uses `ask` (from the catalogue). Classification
     /// is always the 0.5B regardless — enforced here, not trusted to the caller.
     pub fn with_ask_model(models_dir: impl Into<PathBuf>, ask: &'static ModelSpec) -> Self {
@@ -87,22 +80,6 @@ impl Builtin {
     /// The model selected to answer `ask`.
     pub fn ask_model(&self) -> &'static ModelSpec {
         self.ask_spec
-    }
-
-    /// Whether the selected ask model's own files are present — honest state for
-    /// the UI. `false` means `ask` would fall back to the 0.5B (if that is
-    /// present) rather than run the selected model.
-    pub fn ask_ready(&self) -> bool {
-        download::is_ready(self.ask_spec, &self.models_dir)
-    }
-
-    /// Which device the loaded model is on ("Metal"/"CUDA"/"CPU"), or `None` if
-    /// nothing has been loaded yet. Both engines use the same device.
-    pub fn device_label(&self) -> Option<&'static str> {
-        lock(&self.classify_engine)
-            .as_ref()
-            .map(|e| e.device_label)
-            .or_else(|| lock(&self.ask_engine).as_ref().map(|e| e.device_label))
     }
 
     /// The spec `ask` will actually use: the selected model if downloaded, else
@@ -150,16 +127,6 @@ impl Builtin {
 }
 
 impl Provider for Builtin {
-    fn ask(&self, prompt: &str, input: &str) -> Result<String, AiError> {
-        // Combine prompt + input the way Ollama does, under the default system.
-        let user = if input.trim().is_empty() {
-            prompt.to_string()
-        } else {
-            format!("{prompt}\n\n---\n{input}")
-        };
-        self.generate_ask(SYSTEM, &user)
-    }
-
     fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
         // An empty system falls back to the default identity so the template
         // always has a system turn.
@@ -191,13 +158,6 @@ impl Engine {
 
         // Metal on macOS; CPU everywhere else (or if Metal init fails).
         let device = Device::new_metal(0).unwrap_or(Device::Cpu);
-        let device_label = if device.is_metal() {
-            "Metal"
-        } else if device.is_cuda() {
-            "CUDA"
-        } else {
-            "CPU"
-        };
 
         let mut file = File::open(&model_path).map_err(|e| AiError::Load(e.to_string()))?;
         let content =
@@ -212,7 +172,7 @@ impl Engine {
             .filter_map(|t| tokenizer.token_to_id(t))
             .collect();
 
-        Ok(Engine { model, tokenizer, device, device_label, eos })
+        Ok(Engine { model, tokenizer, device, eos })
     }
 
     /// Greedy (temperature-0) decode of at most `max_new` tokens from a fully
@@ -447,20 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn device_label_none_before_load() {
-        let b = Builtin::new(std::env::temp_dir().join("tentakit-nonexistent-models"));
-        assert!(b.device_label().is_none());
-    }
-
-    #[test]
-    fn defaults_ask_to_the_bundled_model() {
-        let b = Builtin::new(std::env::temp_dir().join("tentakit-nonexistent-models"));
-        assert_eq!(b.ask_model().id, catalog::DEFAULT_ASK.id);
-        // With no files present the selected ask model is not ready.
-        assert!(!b.ask_ready());
-    }
-
-    #[test]
     fn with_ask_model_records_the_selection() {
         let b = Builtin::with_ask_model(
             std::env::temp_dir().join("tentakit-nonexistent-models"),
@@ -472,12 +418,12 @@ mod tests {
     #[test]
     fn ask_errors_when_nothing_is_downloaded() {
         // No files on disk: neither the selected 7B nor the 0.5B fallback exist,
-        // so ask surfaces ModelMissing rather than silently doing nothing.
+        // so ask_with surfaces ModelMissing rather than silently doing nothing.
         let b = Builtin::with_ask_model(
             std::env::temp_dir().join("tentakit-nonexistent-models-ask"),
             &catalog::QWEN2_5_CODER_7B_INSTRUCT,
         );
-        assert!(matches!(b.ask("hello", ""), Err(AiError::ModelMissing)));
+        assert!(matches!(b.ask_with("", "hello", ""), Err(AiError::ModelMissing)));
     }
 
     #[test]

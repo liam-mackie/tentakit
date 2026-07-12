@@ -13,6 +13,7 @@ use iced::widget::{
 };
 use iced::{Element, Length};
 
+use super::divider;
 use crate::app::{App, CopyMark, Message, RemoteTestState, pad};
 use crate::config::{AiProvider, ThemePref};
 use crate::icons::{self, icon};
@@ -90,8 +91,6 @@ pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
         .height(Length::Fill)
         .into()
 }
-
-// --- AI provider group --------------------------------------------------
 
 /// The AI card: a provider segmented control, then a state block that depends on
 /// the choice (built-in download lifecycle, remote inputs, or an off hint).
@@ -483,7 +482,7 @@ fn human_ram(bytes: u64) -> String {
 fn remote_hint(t: Tokens) -> Element<'static, Message> {
     row![
         icon(icons::SPARKLES, 13.0).color(t.fg_faint),
-        text("Any OpenAI-compatible server — oMLX, LM Studio, Ollama (/v1).")
+        text("Any OpenAI-compatible server — oMLX, LM Studio.")
             .size(12.0)
             .color(t.fg_faint),
     ]
@@ -545,8 +544,6 @@ fn status_line(glyph: char, color: iced::Color, message: String) -> Element<'sta
 fn mb(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / 1_048_576.0)
 }
-
-// --- shared row controls ------------------------------------------------
 
 fn theme_segments(app: &App, t: Tokens) -> Element<'_, Message> {
     let segment = |label: &'static str, pref: ThemePref| {
@@ -686,14 +683,6 @@ fn setting_row<'a>(
     .into()
 }
 
-fn divider(t: Tokens) -> Element<'static, Message> {
-    container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(theme::divider(t))
-        .into()
-}
-
 fn group<'a>(
     t: Tokens,
     label: &'a str,
@@ -719,8 +708,6 @@ fn group<'a>(
     .spacing(10.0)
     .into()
 }
-
-// --- keyboard group -----------------------------------------------------
 
 /// The rebindable-keys card: one row per action, then a footer noting that the
 /// config file (unlike this UI) accepts multiple chords per action.

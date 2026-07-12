@@ -1,6 +1,6 @@
 //! A generic remote provider speaking the OpenAI-compatible chat-completions
 //! protocol (`POST {base_url}/chat/completions`). One implementation covers
-//! oMLX, LM Studio, vLLM, Ollama's `/v1` endpoint, and hosted APIs — the user
+//! oMLX, LM Studio, vLLM, and hosted APIs — the user
 //! points it at a base URL, names a model, and optionally supplies a key.
 
 use super::{AiError, Provider, Suggestion};
@@ -138,10 +138,6 @@ pub enum PingError {
 }
 
 impl Provider for Remote {
-    fn ask(&self, prompt: &str, input: &str) -> Result<String, AiError> {
-        self.chat(messages_for_ask(prompt, input), MAX_ASK_TOKENS)
-    }
-
     fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
         // A genuine system message carries the guidance; the user turn is the
         // context followed by the question. An empty system collapses to a
@@ -367,7 +363,7 @@ mod tests {
     // Happy-path end-to-end against a one-shot localhost mock (no dev-deps: a
     // std TcpListener speaking just enough HTTP/1.1).
     #[test]
-    fn ask_round_trips_against_local_mock() {
+    fn ask_with_round_trips_against_local_mock() {
         use std::io::{Read, Write};
         use std::net::{TcpListener, TcpStream};
 
@@ -392,7 +388,7 @@ mod tests {
 
         let base = format!("http://{addr}/v1");
         let remote = Remote::new(base, "test-model", Some("secret-key".to_string()));
-        let out = remote.ask("classify this", "{\"a\":1}").unwrap();
+        let out = remote.ask_with("classify this", "what is it?", "{\"a\":1}").unwrap();
         assert_eq!(out, "json.format");
 
         let request = server.join().unwrap().to_lowercase();
@@ -400,6 +396,9 @@ mod tests {
         assert!(request.contains("authorization: bearer secret-key"));
         assert!(request.contains("\"model\":\"test-model\""));
         assert!(request.contains("\"temperature\":0.0"));
+        // A non-empty system rides in a real system turn ahead of the user turn.
+        assert!(request.contains("\"role\":\"system\""));
+        assert!(request.contains("classify this"));
 
         // Read a full HTTP request (headers + Content-Length body) off the wire.
         fn read_http_request(stream: &mut TcpStream) -> String {

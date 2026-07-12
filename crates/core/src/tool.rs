@@ -8,10 +8,8 @@ pub enum Category {
     EncodeDecode,
     FormatValidate,
     Generate,
-    Crypto,
     Text,
     System,
-    Ai,
 }
 
 impl Category {
@@ -20,10 +18,8 @@ impl Category {
             Category::EncodeDecode => "Encode / Decode",
             Category::FormatValidate => "Format / Validate",
             Category::Generate => "Generate",
-            Category::Crypto => "Crypto / Certs",
             Category::Text => "Text / Data",
             Category::System => "System",
-            Category::Ai => "AI",
         }
     }
 }
@@ -32,7 +28,6 @@ impl Category {
 #[derive(Debug, Clone)]
 pub enum Input {
     Text(String),
-    Bytes(Vec<u8>),
     Empty,
 }
 
@@ -52,14 +47,12 @@ impl Input {
         match self {
             Input::Empty => true,
             Input::Text(s) => s.is_empty(),
-            Input::Bytes(b) => b.is_empty(),
         }
     }
 
     pub fn bytes(&self) -> Vec<u8> {
         match self {
             Input::Text(s) => s.as_bytes().to_vec(),
-            Input::Bytes(b) => b.clone(),
             Input::Empty => Vec::new(),
         }
     }
@@ -68,11 +61,8 @@ impl Input {
 /// A hint to the UI about how to render output. The CLI ignores it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Render {
-    Plain,
     Mono,
     Json,
-    Diff,
-    KeyValue,
 }
 
 /// UI colour hint for a structured row. The CLI ignores it.
@@ -129,9 +119,6 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn plain(s: impl Into<String>) -> Self {
-        Self { body: s.into(), render: Render::Plain, sections: Vec::new() }
-    }
     pub fn mono(s: impl Into<String>) -> Self {
         Self { body: s.into(), render: Render::Mono, sections: Vec::new() }
     }

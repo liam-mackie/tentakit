@@ -1,8 +1,8 @@
 //! AI providers. Heuristics (see `detect`) run first; AI handles the fuzzy
 //! cases and the free-form "ask about this" flow. One trait, swappable backends:
 //! a fully local `Builtin` runner (a small model bundled at the user's request)
-//! and a `Remote` OpenAI-compatible server (covering Ollama's `/v1`, LM Studio,
-//! oMLX, vLLM, and hosted APIs).
+//! and a `Remote` OpenAI-compatible server (covering LM Studio, oMLX, vLLM, and
+//! hosted APIs).
 
 pub mod catalog;
 pub mod download;
@@ -39,8 +39,6 @@ pub(crate) fn ensure_tls() {
 pub enum AiError {
     #[error("AI request failed: {0}")]
     Request(String),
-    #[error("AI provider is not configured")]
-    NotConfigured,
     #[error("model files are missing; download them first")]
     ModelMissing,
     #[error("failed to load model: {0}")]
@@ -50,32 +48,20 @@ pub enum AiError {
 /// A blocking AI provider. Fine to call directly on the CLI path; the UI will
 /// call these off the main thread so the event loop never stalls.
 pub trait Provider: Send + Sync {
-    /// Free-form generation: answer `prompt` about `input`.
-    fn ask(&self, prompt: &str, input: &str) -> Result<String, AiError>;
-
     /// Free-form generation with an explicit system prompt and a separate
     /// context block — the shape [`build_ask`] produces. `system` sets the
     /// assistant's role, `context` carries pre-computed facts, and `question`
-    /// is what to answer. The default folds all three into the existing
-    /// [`ask`](Provider::ask) path so every provider works; `Remote` and
-    /// `Builtin` override it to place `system` in a real system turn.
-    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
-        self.ask(system, &ask_user_turn(context, question))
-    }
+    /// is what to answer; `system` rides in a real system turn.
+    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError>;
 
-    /// Rank the most likely tool for `input` against the given catalogue. The
-    /// default routes through `ask` and parses the reply, so any provider gets
-    /// a working router for free; `Builtin` overrides it to reuse its loaded
-    /// model directly. `tools` is `(id, name, one-line description)`.
+    /// Rank the most likely tool for `input` against the given catalogue.
+    /// `tools` is `(id, name, one-line description)`. `Builtin` uses its
+    /// loaded model directly.
     fn classify(
         &self,
         input: &str,
         tools: &[(&str, &str, &str)],
-    ) -> Result<Vec<Suggestion>, AiError> {
-        let prompt = build_classify_prompt(input, tools);
-        let reply = self.ask(&prompt, "")?;
-        Ok(parse_suggestion(&reply, tools))
-    }
+    ) -> Result<Vec<Suggestion>, AiError>;
 }
 
 /// Which backend answers AI queries when AI is enabled. The "off" state lives
@@ -86,29 +72,15 @@ pub enum ProviderKind {
     /// Fully local: a small model bundled at the user's request. Offline-first.
     #[default]
     Builtin,
-    /// Any OpenAI-compatible chat endpoint (oMLX, LM Studio, vLLM, Ollama's
-    /// `/v1`, or a hosted API).
+    /// Any OpenAI-compatible chat endpoint (oMLX, LM Studio, vLLM, or a hosted
+    /// API).
     Remote,
-}
-
-impl ProviderKind {
-    /// All variants in settings-picker order.
-    pub const ALL: [ProviderKind; 2] = [ProviderKind::Builtin, ProviderKind::Remote];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ProviderKind::Builtin => "Built-in (local model)",
-            ProviderKind::Remote => "Remote (OpenAI-compatible)",
-        }
-    }
 }
 
 /// A fully-specified provider choice, ready to build. The app holds this as
 /// `Option<ProviderConfig>`: `None` is "AI off", `Some(cfg)` an enabled provider.
 #[derive(Debug, Clone)]
 pub enum ProviderConfig {
-    /// Built-in provider with the default ask model (the bundled 0.5B).
-    Builtin { models_dir: PathBuf },
     /// Built-in provider with an explicitly selected ask model. `ask_model_id`
     /// is a catalogue id (see [`ModelSpec::by_id`]); an unknown id degrades to
     /// the default. Classification always uses the 0.5B regardless.
@@ -119,9 +91,7 @@ pub enum ProviderConfig {
 impl ProviderConfig {
     pub fn kind(&self) -> ProviderKind {
         match self {
-            ProviderConfig::Builtin { .. } | ProviderConfig::BuiltinAsk { .. } => {
-                ProviderKind::Builtin
-            }
+            ProviderConfig::BuiltinAsk { .. } => ProviderKind::Builtin,
             ProviderConfig::Remote { .. } => ProviderKind::Remote,
         }
     }
@@ -129,7 +99,6 @@ impl ProviderConfig {
     /// Instantiate the chosen provider.
     pub fn build(self) -> Box<dyn Provider> {
         match self {
-            ProviderConfig::Builtin { models_dir } => Box::new(Builtin::new(models_dir)),
             ProviderConfig::BuiltinAsk { models_dir, ask_model_id } => {
                 Box::new(Builtin::with_ask_model(models_dir, ModelSpec::by_id(&ask_model_id)))
             }
@@ -313,11 +282,8 @@ mod tests {
     }
 
     #[test]
-    fn provider_kind_labels() {
+    fn provider_kind_default_is_builtin() {
         assert_eq!(ProviderKind::default(), ProviderKind::Builtin);
-        for k in ProviderKind::ALL {
-            assert!(!k.label().is_empty());
-        }
     }
 
     #[test]
@@ -338,10 +304,6 @@ mod tests {
 
     #[test]
     fn provider_config_maps_to_kind_and_builds() {
-        let builtin = ProviderConfig::Builtin { models_dir: "/tmp/models".into() };
-        assert_eq!(builtin.kind(), ProviderKind::Builtin);
-        let _: Box<dyn Provider> = builtin.build();
-
         let builtin_ask = ProviderConfig::BuiltinAsk {
             models_dir: "/tmp/models".into(),
             ask_model_id: "qwen2.5-coder-3b-instruct".into(),

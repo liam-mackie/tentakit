@@ -5,10 +5,11 @@ use iced::alignment::Vertical;
 use iced::widget::{Column, Row, Space, button, container, row, scrollable, text, text_input};
 use iced::{Element, Length};
 
+use super::{copy_button, error_banner, status_color, truncate};
 use crate::app::{App, AskRun, AskState, CopyMark, Message, ToolRun, pad};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
-use tentakit_core::{Output, ParamKind, ParamSpec, Params, Render, RowStatus};
+use tentakit_core::{Output, ParamKind, ParamSpec, Params};
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     // An ask shares the panel slot with tool runs; when present it is what shows.
@@ -46,20 +47,7 @@ fn header<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message>
     }
 
     let copied = matches!(app.copied, Some((CopyMark::Output, _)));
-    let copy = button(
-        row![
-            icon(if copied { icons::CHECK } else { icons::COPY }, 13.0)
-                .color(if copied { t.success } else { t.fg_muted }),
-            text(if copied { "Copied" } else { "Copy" })
-                .size(12.0)
-                .color(if copied { t.success } else { t.fg_muted }),
-        ]
-        .spacing(6.0)
-        .align_y(Vertical::Center),
-    )
-    .on_press(Message::CopyOutput)
-    .padding(pad(6.0, 10.0))
-    .style(theme::hint_button(t));
+    let copy = copy_button(t, copied, Message::CopyOutput);
 
     let open_tab = button(icon(icons::FILE_PLUS, 15.0).color(t.fg_muted))
         .on_press(Message::OpenOutputAsTab)
@@ -121,7 +109,7 @@ fn param_control<'a>(t: Tokens, spec: &'a ParamSpec, params: &Params) -> Element
 fn body<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message> {
     match &run.outcome {
         // The banner hugs its content at the top rather than flooding the panel.
-        Err(err) => container(error_banner(t, err))
+        Err(err) => container(error_banner(t, "Couldn't run this tool", err))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Vertical::Top)
@@ -152,13 +140,8 @@ fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message
         block = block
             .push(text(section.title.clone()).size(10.5).font(theme::semibold()).color(t.fg_faint));
         for r in &section.rows {
-            let value_color = match r.status {
-                Some(RowStatus::Good) => t.success,
-                Some(RowStatus::Warn) => t.warning,
-                Some(RowStatus::Bad) => t.danger,
-                None => t.fg,
-            };
-            let value = text(r.value.clone()).size(13.0).font(theme::mono()).color(value_color);
+            let value =
+                text(r.value.clone()).size(13.0).font(theme::mono()).color(status_color(t, r.status));
             let line: Element<'_, Message> = if r.key.is_empty() {
                 // A keyless blob (a shell stdout/stderr stream) fills the width and
                 // wraps; the copy button trails it at the top so it stays reachable.
@@ -208,37 +191,13 @@ fn row_copy(t: Tokens, i: usize, copied: Option<(CopyMark, std::time::Instant)>)
 }
 
 fn raw<'a>(t: Tokens, out: &'a Output) -> Element<'a, Message> {
-    let inner = match out.render {
-        Render::Plain => text(out.body.clone()).size(13.0).color(t.fg),
-        _ => text(out.body.clone()).size(12.5).font(theme::mono()).color(t.fg_muted),
-    };
+    let inner = text(out.body.clone()).size(12.5).font(theme::mono()).color(t.fg_muted);
     container(inner)
         .width(Length::Fill)
         .padding(pad(12.0, 14.0))
         .style(theme::tile(t))
         .into()
 }
-
-fn error_banner<'a>(t: Tokens, err: &'a str) -> Element<'a, Message> {
-    container(
-        row![
-            icon(icons::TRIANGLE_ALERT, 16.0).color(t.danger),
-            iced::widget::column![
-                text("Couldn't run this tool").size(13.5).font(theme::semibold()).color(t.danger),
-                text(err.to_string()).size(12.5).color(t.fg_muted),
-            ]
-            .spacing(4.0),
-        ]
-        .spacing(11.0)
-        .align_y(Vertical::Top),
-    )
-    .width(Length::Fill)
-    .padding(pad(14.0, 16.0))
-    .style(theme::danger_banner(t))
-    .into()
-}
-
-// --- ask panel ----------------------------------------------------------
 
 /// The ask header: an "ASK · <provider>" label with a whole-answer copy (once
 /// answered) and close, over the question echoed muted.
@@ -255,22 +214,7 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
     controls = controls.push(Space::new().width(Length::Fill));
     if matches!(ask.state, AskState::Done(_)) {
         let copied = matches!(app.copied, Some((CopyMark::Output, _)));
-        controls = controls.push(
-            button(
-                row![
-                    icon(if copied { icons::CHECK } else { icons::COPY }, 13.0)
-                        .color(if copied { t.success } else { t.fg_muted }),
-                    text(if copied { "Copied" } else { "Copy" })
-                        .size(12.0)
-                        .color(if copied { t.success } else { t.fg_muted }),
-                ]
-                .spacing(6.0)
-                .align_y(Vertical::Center),
-            )
-            .on_press(Message::CopyOutput)
-            .padding(pad(6.0, 10.0))
-            .style(theme::hint_button(t)),
-        );
+        controls = controls.push(copy_button(t, copied, Message::CopyOutput));
     }
     controls = controls.push(
         button(icon(icons::X, 14.0).color(t.fg_muted))
@@ -279,7 +223,7 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
             .style(theme::icon_button(t)),
     );
 
-    iced::widget::column![controls, text(echo(&ask.question, 88)).size(12.5).color(t.fg_muted)]
+    iced::widget::column![controls, text(truncate(&ask.question, 88)).size(12.5).color(t.fg_muted)]
         .spacing(6.0)
         .width(Length::Fill)
         .into()
@@ -309,40 +253,10 @@ fn ask_body<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into(),
-        AskState::Failed(err) => container(ask_error(t, err))
+        AskState::Failed(err) => container(error_banner(t, "The ask didn't go through", err))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_y(Vertical::Top)
             .into(),
-    }
-}
-
-fn ask_error<'a>(t: Tokens, err: &'a str) -> Element<'a, Message> {
-    container(
-        row![
-            icon(icons::TRIANGLE_ALERT, 16.0).color(t.danger),
-            iced::widget::column![
-                text("The ask didn't go through").size(13.5).font(theme::semibold()).color(t.danger),
-                text(err.to_string()).size(12.5).color(t.fg_muted),
-            ]
-            .spacing(4.0),
-        ]
-        .spacing(11.0)
-        .align_y(Vertical::Top),
-    )
-    .width(Length::Fill)
-    .padding(pad(14.0, 16.0))
-    .style(theme::danger_banner(t))
-    .into()
-}
-
-/// A single-line, truncated echo of the question for the header.
-fn echo(s: &str, max: usize) -> String {
-    let clean: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
-    if clean.chars().count() > max {
-        let head: String = clean.chars().take(max.saturating_sub(1)).collect();
-        format!("{head}…")
-    } else {
-        clean
     }
 }

@@ -1,7 +1,7 @@
 //! Holds every tool and answers the two questions the UI/CLI ask: "give me a
 //! tool by id" and "which tools match this query".
 
-use crate::tool::{Category, Tool};
+use crate::tool::Tool;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
@@ -29,7 +29,7 @@ impl Registry {
     pub fn classifier_candidates(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         self.tools
             .iter()
-            .filter(|t| t.category() != Category::Ai && !t.ai_excluded())
+            .filter(|t| !t.ai_excluded())
             .map(|t| (t.id(), t.name(), t.description()))
             .collect()
     }

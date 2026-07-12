@@ -1,9 +1,5 @@
 //! The Tentakit design language, ported from the Claude Design spec.
 //!
-//! Some tokens and style factories are part of the kit but not yet wired into a
-//! screen; keep them available rather than deleting them.
-#![allow(dead_code)]
-//!
 //! All colour lives here as tokens (dark + light), and every widget style is a
 //! factory that captures a `Tokens` value — so the whole UI recolours from one
 //! `Mode`. Values match the spec's `--bg-*`, `--fg-*`, `--accent`, etc.
@@ -28,8 +24,6 @@ impl Mode {
     }
 }
 
-// --- type -------------------------------------------------------------------
-
 /// The UI face (Inter) and the code face (JetBrains Mono), registered at boot.
 pub const UI: Font = Font::with_name("Inter");
 pub const MONO: Font = Font::with_name("JetBrains Mono");
@@ -46,9 +40,6 @@ pub fn bold() -> Font {
 pub fn mono() -> Font {
     MONO
 }
-pub fn mono_medium() -> Font {
-    Font { weight: Weight::Medium, ..MONO }
-}
 
 #[derive(Clone, Copy)]
 pub struct Tokens {
@@ -64,9 +55,7 @@ pub struct Tokens {
     pub accent: Color,
     pub on_accent: Color,
     pub accent_soft: Color,
-    pub accent_line: Color,
     pub success: Color,
-    pub success_soft: Color,
     pub warning: Color,
     pub danger: Color,
     pub danger_soft: Color,
@@ -112,9 +101,7 @@ pub fn tokens(mode: Mode) -> Tokens {
             accent,
             on_accent: Color::WHITE,
             accent_soft: alpha(accent, 0.15),
-            accent_line: alpha(accent, 0.40),
             success: rgb(0x3f, 0xb9, 0x50),
-            success_soft: alpha(rgb(0x3f, 0xb9, 0x50), 0.16),
             warning: rgb(0xd2, 0x99, 0x22),
             danger: rgb(0xf8, 0x51, 0x49),
             danger_soft: alpha(rgb(0xf8, 0x51, 0x49), 0.16),
@@ -136,9 +123,7 @@ pub fn tokens(mode: Mode) -> Tokens {
             accent,
             on_accent: Color::WHITE,
             accent_soft: alpha(accent, 0.13),
-            accent_line: alpha(accent, 0.40),
             success: rgb(0x1a, 0x7f, 0x37),
-            success_soft: alpha(rgb(0x1a, 0x7f, 0x37), 0.14),
             warning: rgb(0x9a, 0x67, 0x00),
             danger: rgb(0xd1, 0x24, 0x2f),
             danger_soft: alpha(rgb(0xd1, 0x24, 0x2f), 0.14),
@@ -147,35 +132,11 @@ pub fn tokens(mode: Mode) -> Tokens {
     }
 }
 
-// --- container styles ---------------------------------------------------
-
 fn surface(bg: Color, border: Color, radius: f32, fg: Color) -> container::Style {
     container::Style {
         text_color: Some(fg),
         background: Some(Background::Color(bg)),
         border: Border { color: border, width: 1.0, radius: radius.into() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
-/// The whole window: the desk colour, behind everything.
-pub fn root(t: Tokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(t.fg),
-        background: Some(Background::Color(t.bg0)),
-        border: Border::default(),
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
-/// The left navigation rail.
-pub fn sidebar(t: Tokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(t.fg),
-        background: Some(Background::Color(t.bg1)),
-        border: Border::default(),
         shadow: Shadow::default(),
         snap: true,
     }
@@ -206,17 +167,6 @@ pub fn tile(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| surface(t.bg2, t.border, 10.0, t.fg)
 }
 
-/// The brand mark tile: soft accent fill.
-pub fn brand_tile(t: Tokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(t.accent),
-        background: Some(Background::Color(t.accent_soft)),
-        border: Border { color: t.accent_line, width: 1.0, radius: 10.0.into() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
 /// A soft status pill (background + matching text set at the call site).
 pub fn pill(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
@@ -228,7 +178,6 @@ pub fn pill(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A solid-fill block (brand marks, swatches).
 pub fn block(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: None,
@@ -239,7 +188,6 @@ pub fn block(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A category tag chip.
 pub fn tag(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: Some(t.fg_muted),
@@ -250,7 +198,6 @@ pub fn tag(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// A 1px vertical/horizontal divider (size set by the caller).
 pub fn divider(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: None,
@@ -260,19 +207,6 @@ pub fn divider(t: Tokens) -> impl Fn(&Theme) -> container::Style {
         snap: true,
     }
 }
-
-/// A title strip / toolbar band (bg2).
-pub fn strip(t: Tokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: Some(t.fg),
-        background: Some(Background::Color(t.bg2)),
-        border: Border::default(),
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
-// --- button styles ------------------------------------------------------
 
 fn lighten(c: Color, amt: f32) -> Color {
     Color {
@@ -312,26 +246,6 @@ pub fn secondary_button(t: Tokens) -> impl Fn(&Theme, button::Status) -> button:
             background: Some(Background::Color(bg)),
             text_color: t.fg,
             border: Border { color: t.border, width: 1.0, radius: 9.0.into() },
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
-}
-
-/// A sidebar nav row. Active rows glow with soft accent.
-pub fn nav_button(t: Tokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let bg = if active {
-            t.accent_soft
-        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            t.bg2
-        } else {
-            Color::TRANSPARENT
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: if active { t.fg } else { t.fg_muted },
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
             shadow: Shadow::default(),
             snap: true,
         }
@@ -379,8 +293,6 @@ pub fn segment_button(t: Tokens, active: bool) -> impl Fn(&Theme, button::Status
     }
 }
 
-// --- text input / editor styles ----------------------------------------
-
 fn focus_border(t: Tokens, status_focused: bool) -> Border {
     Border {
         color: if status_focused { t.accent } else { t.border },
@@ -423,21 +335,6 @@ pub fn editor(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor:
     }
 }
 
-/// A read-only editor used to show highlighted output inside the panel.
-pub fn editor_readonly(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
-    move |_, _status| text_editor::Style {
-        background: Background::Color(t.bg2),
-        border: Border { color: t.border, width: 1.0, radius: 10.0.into() },
-        placeholder: t.fg_faint,
-        value: t.fg,
-        selection: t.accent_soft,
-        gutter_background: None,
-        gutter_text: t.fg_faint,
-        gutter_text_current: t.fg_muted,
-        current_line: None,
-    }
-}
-
 /// A small text input for editable tool parameters.
 pub fn param_input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
@@ -456,8 +353,6 @@ pub fn param_input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_inp
         }
     }
 }
-
-// --- shell surfaces -----------------------------------------------------
 
 /// The top tab strip and the bottom status bar: a raised band on the desk.
 /// The `radius` rounds only the window-edge corners so a transparent, rounded
@@ -591,8 +486,6 @@ pub fn scrim(mode: Mode) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-// --- shell buttons ------------------------------------------------------
-
 /// A tab in the top strip. The active tab wears the desk colour so it reads as
 /// continuous with the editor below it.
 pub fn tab(t: Tokens, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -672,20 +565,6 @@ pub fn chip_primary(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Sty
                 offset: Vector::new(0.0, 6.0),
                 blur_radius: 16.0,
             },
-            snap: true,
-        }
-    }
-}
-
-/// A secondary detection chip: quiet tile.
-pub fn chip_secondary(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if hover { t.bg3 } else { t.bg2 })),
-            text_color: t.fg_muted,
-            border: Border { color: t.border, width: 1.0, radius: 8.0.into() },
-            shadow: Shadow::default(),
             snap: true,
         }
     }

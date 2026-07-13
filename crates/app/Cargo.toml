@@ -15,12 +15,13 @@ cosmic-text = "=0.15.0"
 dark-light = "2.0.0"
 directories = "6.0.0"
 global-hotkey = "0.8.0"
-iced = { version = "0.14.0", features = ["highlighter", "tokio"] }
+iced = { version = "0.14.0", features = ["highlighter", "tokio", "svg"] }
 iced_core = "0.14.0"
 iced_graphics = "0.14.0"
 png = "0.18.1"
 rfd = "0.17.2"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
 tentakit-core = { path = "../core" }
 toml = "1.1.2"
 tray-icon = "0.24.1"

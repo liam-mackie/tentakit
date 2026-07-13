@@ -95,6 +95,9 @@ fn from_date(s: &str) -> Result<DateTime<Utc>, ToolError> {
     if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap()));
     }
+    if let Some(dt) = timefmt::parse_human(s) {
+        return Ok(dt);
+    }
     Err(ToolError::Invalid("not a unix timestamp or a recognised date".into()))
 }
 
@@ -153,5 +156,40 @@ mod tests {
     #[test]
     fn rejects_gibberish() {
         assert!(run("not a date", "auto").is_err());
+    }
+
+    #[test]
+    fn human_datetime_to_unix() {
+        // "Jul 6, 2026 4:07 PM" is 2026-07-06T16:07:00Z.
+        let out = run("Jul 6, 2026 4:07 PM", "auto").unwrap();
+        assert_eq!(out.body, "1783354020");
+    }
+
+    #[test]
+    fn full_month_name_date_only() {
+        // %B parses the long name too, so "July" behaves like "Jul".
+        let out = run("July 6, 2026", "auto").unwrap();
+        assert_eq!(out.body, "1783296000");
+    }
+
+    #[test]
+    fn rfc2822_offset_is_honoured() {
+        // 12:07 at -0400 is 16:07 UTC — the offset must be applied, not dropped.
+        let out = run("6 Jul 2026 12:07:00 -0400", "auto").unwrap();
+        assert_eq!(out.body, "1783354020");
+    }
+
+    #[test]
+    fn slash_date_to_unix() {
+        // Month-first US slash date, midnight UTC.
+        let out = run("07/06/2026", "auto").unwrap();
+        assert_eq!(out.body, "1783296000");
+    }
+
+    #[test]
+    fn lowercase_month_parses() {
+        // chrono matches month names case-insensitively, so "jul" is accepted.
+        let out = run("jul 6, 2026", "auto").unwrap();
+        assert_eq!(out.body, "1783296000");
     }
 }

@@ -5,8 +5,10 @@
 //! runs unless the user picked this provider and downloaded the files. Metal on
 //! macOS, CPU everywhere else.
 
-use super::catalog::{self, ModelSpec};
-use super::{download, AiError, Provider, Suggestion};
+use super::catalog::{self, ModelSpec, Role};
+use super::{
+    download, AgentEvent, AiError, Provider, Suggestion, ToolCall, ToolCallResult, ToolDef,
+};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor, D};
 use candle_transformers::models::quantized_qwen2::ModelWeights;
@@ -17,6 +19,11 @@ use tokenizers::Tokenizer;
 
 /// The free-form `ask` path allows a longer (still bounded) reply.
 const MAX_ASK_TOKENS: usize = 200;
+
+/// The agentic loop needs more room: a tool call carries a JSON blob of
+/// arguments (an `editor.replace` can hold a whole document), and a truncated
+/// call is a garbled call. Bounded still — local generation is greedy and slow.
+const MAX_AGENT_TOKENS: usize = 1024;
 
 /// Classification uses constrained scoring, not free generation: we score each
 /// tool (plus an explicit "none") as a candidate answer and pick the argmax.
@@ -118,11 +125,16 @@ impl Builtin {
     /// classifier, the already-loaded classify engine is reused rather than
     /// loading a second copy of the same weights.
     fn generate_ask(&self, system: &str, user: &str) -> Result<String, AiError> {
-        let templated = chat_prompt(system, user);
+        self.generate_prompt(&chat_prompt(system, user), MAX_ASK_TOKENS)
+    }
+
+    /// Generate from a fully-built prompt (the agentic loop assembles its own
+    /// multi-turn ChatML). Routes to the effective ask model's engine.
+    fn generate_prompt(&self, prompt: &str, max_new: usize) -> Result<String, AiError> {
         let spec = self.effective_ask_spec()?;
         let slot =
             if spec.id == catalog::CLASSIFIER.id { &self.classify_engine } else { &self.ask_engine };
-        self.with_engine(slot, spec, |engine| engine.generate(&templated, MAX_ASK_TOKENS))
+        self.with_engine(slot, spec, |engine| engine.generate(prompt, max_new))
     }
 }
 
@@ -148,6 +160,194 @@ impl Provider for Builtin {
             engine.classify_scored(input, tools)
         })
     }
+
+    /// A tool-calling loop for the Coder (`Role::Ask`) models, using the native
+    /// Qwen2.5 function-calling convention the models are trained on: tools are
+    /// declared in a `<tools>` block in the system turn, the model replies with
+    /// `<tool_call>{…}</tool_call>`, and results feed back in a `<tool_response>`
+    /// user turn. The 0.5B (or any model that resolves to the classifier) can't
+    /// tool-call reliably, so it degrades to a plain
+    /// [`ask_with`](Provider::ask_with).
+    fn ask_agentic(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        tools: &[ToolDef],
+        exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
+        events: &mut dyn FnMut(AgentEvent),
+        max_steps: usize,
+    ) -> Result<String, AiError> {
+        let spec = self.effective_ask_spec()?;
+        if tools.is_empty() || max_steps == 0 || spec.role != Role::Ask {
+            return self.ask_with(system, question, context);
+        }
+
+        let base = if system.trim().is_empty() { SYSTEM } else { system };
+        let sys = tools_system_prompt(base, tools);
+        // The conversation turns after the system turn — grown each round.
+        let mut turns: Vec<(&str, String)> = vec![("user", super::ask_user_turn(context, question))];
+
+        for _ in 0..max_steps {
+            let reply = self.generate_prompt(&render_chatml(&sys, &turns), MAX_AGENT_TOKENS)?;
+            let calls = parse_tool_calls(&reply, tools);
+            if calls.is_empty() {
+                return Ok(reply);
+            }
+            // Prose around the <tool_call> tags is the model narrating itself;
+            // the trailing break keeps coalesced trace paragraphs apart.
+            let narration = strip_tool_calls(&reply);
+            if !narration.is_empty() {
+                events(AgentEvent::Thinking(format!("{narration}\n\n")));
+            }
+            // Echo the assistant's tool call(s), then answer each with a response.
+            turns.push(("assistant", reply));
+            let mut responses = String::new();
+            for call in &calls {
+                events(AgentEvent::ToolCall {
+                    name: call.name.clone(),
+                    args: call.arguments.to_string(),
+                });
+                let result = exec(call);
+                events(AgentEvent::ToolResult {
+                    name: call.name.clone(),
+                    content: result.content.clone(),
+                });
+                responses
+                    .push_str(&format!("<tool_response>\n{}\n</tool_response>\n", result.content));
+            }
+            turns.push(("user", responses));
+        }
+
+        // Out of steps: force a final answer with tools withheld.
+        turns.push((
+            "user",
+            "Provide your final answer now as plain text. Do not call any more tools.".to_string(),
+        ));
+        self.generate_prompt(&render_chatml(&sys, &turns), MAX_AGENT_TOKENS)
+    }
+}
+
+/// The system turn for the agentic loop: the base identity plus a Qwen-style
+/// `<tools>` declaration and the `<tool_call>` protocol the Coder models expect.
+fn tools_system_prompt(base: &str, tools: &[ToolDef]) -> String {
+    let mut s = String::from(base);
+    s.push_str(
+        "\n\n# Tools\n\nYou may call one or more functions to gather facts or to act on the \
+         document. Function signatures are given within <tools></tools>:\n<tools>\n",
+    );
+    for tool in tools {
+        let sig = serde_json::json!({
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": tool.params_schema,
+        });
+        s.push_str(&serde_json::to_string(&sig).unwrap_or_default());
+        s.push('\n');
+    }
+    s.push_str(
+        "</tools>\n\nTo call a function, return a JSON object with its name and arguments within \
+         <tool_call></tool_call>:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": {...}}\n\
+         </tool_call>\n\nTo change the document, call editor.replace or editor.insert. When you \
+         are done, reply with your final answer as plain text (no tool call).",
+    );
+    s
+}
+
+/// Render a system turn plus a list of `(role, content)` turns as ChatML, primed
+/// for the assistant to respond.
+fn render_chatml(system: &str, turns: &[(&str, String)]) -> String {
+    let mut s = format!("<|im_start|>system\n{system}<|im_end|>\n");
+    for (role, content) in turns {
+        s.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+    }
+    s.push_str("<|im_start|>assistant\n");
+    s
+}
+
+/// The reply with every `<tool_call>…</tool_call>` span removed — the prose the
+/// model wrote around its calls, surfaced as a Thinking event.
+fn strip_tool_calls(reply: &str) -> String {
+    let mut out = String::new();
+    let mut rest = reply;
+    while let Some(open) = rest.find("<tool_call>") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + "<tool_call>".len()..];
+        match after.find("</tool_call>") {
+            Some(close) => rest = &after[close + "</tool_call>".len()..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Every valid `<tool_call>` in a reply, in order. Falls back to a bare `{…}`
+/// object when the model omits the tags. Empty means "this is a final answer".
+fn parse_tool_calls(reply: &str, tools: &[ToolDef]) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut rest = reply;
+    while let Some(open) = rest.find("<tool_call>") {
+        let after = &rest[open + "<tool_call>".len()..];
+        let (block, next) = match after.find("</tool_call>") {
+            Some(close) => (&after[..close], &after[close..]),
+            None => (after, ""),
+        };
+        if let Some(call) = parse_one_call(block, tools) {
+            calls.push(call);
+        }
+        rest = next;
+    }
+    if calls.is_empty()
+        && let Some(json) = extract_json_object(reply)
+        && let Some(call) = parse_one_call(json, tools)
+    {
+        calls.push(call);
+    }
+    calls
+}
+
+/// Parse a single tool call from a JSON fragment, or `None` when it isn't a call
+/// for a known tool. The name may live under `name` or `tool`.
+fn parse_one_call(fragment: &str, tools: &[ToolDef]) -> Option<ToolCall> {
+    let json = extract_json_object(fragment)?;
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let name = value.get("name").or_else(|| value.get("tool")).and_then(|v| v.as_str())?;
+    if !tools.iter().any(|t| t.name == name) {
+        return None;
+    }
+    let arguments = value.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
+    Some(ToolCall { name: name.to_string(), arguments })
+}
+
+/// The first balanced `{...}` run in `s`, respecting strings and escapes, or
+/// `None` when there is no complete object. Delimiters are ASCII, so scanning by
+/// byte is safe across multibyte content.
+fn extract_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for i in start..bytes.len() {
+        match bytes[i] {
+            _ if escaped => escaped = false,
+            b'\\' if in_str => escaped = true,
+            b'"' => in_str = !in_str,
+            b'{' if !in_str => depth += 1,
+            b'}' if !in_str => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Engine {
@@ -451,5 +651,99 @@ mod tests {
         let long = "z".repeat(super::super::MAX_INPUT_CHARS + 20);
         let p = build_score_prompt(&long, &["Base64", NONE_LABEL]);
         assert!(p.contains("[input truncated]"));
+    }
+
+    fn tool(name: &str) -> ToolDef {
+        ToolDef {
+            name: name.to_string(),
+            description: "d".to_string(),
+            params_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn extract_json_object_handles_nesting_prose_and_strings() {
+        assert_eq!(extract_json_object("{\"a\":1}"), Some("{\"a\":1}"));
+        // Wrapped in prose, with a nested object.
+        assert_eq!(
+            extract_json_object("sure: {\"tool\":\"x\",\"arguments\":{\"k\":\"v\"}} done"),
+            Some("{\"tool\":\"x\",\"arguments\":{\"k\":\"v\"}}")
+        );
+        // A brace inside a string must not end the object early.
+        assert_eq!(extract_json_object(r#"{"t":"a}b"}"#), Some(r#"{"t":"a}b"}"#));
+        // No complete object.
+        assert_eq!(extract_json_object("no json here"), None);
+        assert_eq!(extract_json_object("{unterminated"), None);
+    }
+
+    #[test]
+    fn parse_one_call_reads_known_tools_only() {
+        let tools = [tool("web.search"), tool("json.format")];
+
+        let call = parse_one_call(
+            "{\"name\":\"web.search\",\"arguments\":{\"query\":\"tokio\"}}",
+            &tools,
+        )
+        .unwrap();
+        assert_eq!(call.name, "web.search");
+        assert_eq!(call.arguments.get("query").unwrap(), "tokio");
+
+        // `tool` is accepted as an alias for `name`.
+        assert!(parse_one_call("{\"tool\":\"json.format\"}", &tools).is_some());
+        // An unknown tool reads as a final answer, not a call.
+        assert!(parse_one_call("{\"name\":\"rm -rf\"}", &tools).is_none());
+        // Plain prose is a final answer.
+        assert!(parse_one_call("The latest version is 1.40.", &tools).is_none());
+    }
+
+    #[test]
+    fn parse_tool_calls_reads_qwen_tags_and_bare_json() {
+        let tools = [tool("json.format"), tool("editor.replace")];
+
+        // The native Qwen shape: one or more <tool_call> blocks, possibly with
+        // prose around them.
+        let reply = "Let me format it.\n<tool_call>\n{\"name\": \"json.format\", \
+                     \"arguments\": {\"input\": \"{}\"}}\n</tool_call>";
+        let calls = parse_tool_calls(reply, &tools);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "json.format");
+
+        // Two calls in one reply.
+        let two = "<tool_call>{\"name\":\"json.format\",\"arguments\":{}}</tool_call>\
+                   <tool_call>{\"name\":\"editor.replace\",\"arguments\":{\"text\":\"x\"}}</tool_call>";
+        assert_eq!(parse_tool_calls(two, &tools).len(), 2);
+
+        // Fallback: a bare JSON object with no tags still parses as a call.
+        assert_eq!(parse_tool_calls("{\"name\":\"json.format\"}", &tools).len(), 1);
+
+        // A plain answer yields no calls.
+        assert!(parse_tool_calls("It's valid JSON.", &tools).is_empty());
+    }
+
+    #[test]
+    fn tools_system_prompt_declares_tools_in_qwen_format() {
+        let tools = [ToolDef {
+            name: "web.search".to_string(),
+            description: "search the web".to_string(),
+            params_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "query": {"type": "string"} }
+            }),
+        }];
+        let p = tools_system_prompt("You are an assistant.", &tools);
+        assert!(p.contains("<tools>"));
+        assert!(p.contains("</tools>"));
+        assert!(p.contains("<tool_call>"));
+        assert!(p.contains("\"name\":\"web.search\""));
+    }
+
+    #[test]
+    fn render_chatml_frames_turns_and_primes_assistant() {
+        let turns = [("user", "hi".to_string()), ("assistant", "hello".to_string())];
+        let p = render_chatml("sys", &turns);
+        assert!(p.starts_with("<|im_start|>system\nsys<|im_end|>"));
+        assert!(p.contains("<|im_start|>user\nhi<|im_end|>"));
+        assert!(p.contains("<|im_start|>assistant\nhello<|im_end|>"));
+        assert!(p.ends_with("<|im_start|>assistant\n"));
     }
 }

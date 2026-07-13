@@ -8,9 +8,11 @@ mod json;
 mod jwt;
 mod shell;
 mod time;
-mod timefmt;
+pub(crate) mod timefmt;
 mod url;
 mod uuid;
+mod web_fetch;
+mod web_search;
 
 use crate::tool::Tool;
 
@@ -25,5 +27,7 @@ pub fn builtins() -> Vec<Box<dyn Tool>> {
         Box::new(time::TimeConvert),
         Box::new(case::CaseConvert),
         Box::new(shell::ShellRun),
+        Box::new(web_search::WebSearch),
+        Box::new(web_fetch::WebFetch),
     ]
 }

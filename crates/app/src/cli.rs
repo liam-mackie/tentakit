@@ -126,17 +126,19 @@ fn run_tool(id: &str, input: Option<String>, params: Vec<(String, String)>) -> a
 }
 
 fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
-    use tentakit_core::ai::{Builtin, ProviderConfig};
+    use tentakit_core::ai::{AgentEvent, Builtin, ModelSpec, ProviderConfig, Role};
 
     use crate::config::{self, AiProvider, Config};
 
     let config = Config::load();
     let input = read_stdin();
 
-    let provider = match config.ai.provider {
+    // `agentic` mirrors the UI's gating: endpoints always tool-call; the
+    // built-in only when the selected ask model is a Coder (`Role::Ask`) model.
+    let (provider, agentic) = match config.ai.provider {
         AiProvider::Off => anyhow::bail!(
             "AI is off. Turn it on in Settings (⌘,) → AI, or set `provider` under \
-             `[ai]` in config.toml to \"builtin\" or \"remote\"."
+             `[ai]` in config.toml to \"builtin\", \"openai\", or \"anthropic\"."
         ),
         AiProvider::Builtin => {
             let dir = config::data_dir()
@@ -154,36 +156,83 @@ fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| config.ai.builtin_ask_model.clone());
-            ProviderConfig::BuiltinAsk { models_dir: dir, ask_model_id }.build()
+            let agentic = ModelSpec::by_id(&ask_model_id).role == Role::Ask;
+            (ProviderConfig::BuiltinAsk { models_dir: dir, ask_model_id }.build(), agentic)
         }
-        AiProvider::Remote => {
+        AiProvider::OpenAi => {
             let model = model_override
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .or_else(|| {
-                    let m = config.ai.remote_model.trim();
+                    let m = config.ai.openai_model.trim();
                     (!m.is_empty()).then(|| m.to_string())
                 })
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "no remote model set. Pass --model, or set `remote_model` under \
+                        "no OpenAI model set. Pass --model, or set `openai_model` under \
                          `[ai]` in config.toml."
                     )
                 })?;
             let api_key = {
-                let k = config.ai.remote_api_key.trim();
+                let k = config.ai.openai_api_key.trim();
                 (!k.is_empty()).then(|| k.to_string())
             };
-            ProviderConfig::Remote { base_url: config.ai.remote_endpoint, model, api_key }.build()
+            let cfg = ProviderConfig::Remote {
+                base_url: config.ai.openai_endpoint.clone(),
+                model,
+                api_key,
+            };
+            (cfg.build(), true)
+        }
+        AiProvider::Anthropic => {
+            let model = model_override
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| config.ai.anthropic_model.clone());
+            let cfg = ProviderConfig::Anthropic {
+                base_url: config.ai.anthropic_endpoint.clone(),
+                model,
+                api_key: config.ai.anthropic_api_key.clone(),
+            };
+            (cfg.build(), true)
         }
     };
 
-    // Enrich the ask with guidance and pre-computed facts (current time, the
-    // decoded token, the tool list) so the model answers from ground truth
-    // rather than guessing. The question rides separately from that context.
+    // Enrich the ask with guidance and grounding facts (the current time, and —
+    // on the plain path — pre-computed tool output and the tool list) so the
+    // model answers from ground truth rather than guessing. The question rides
+    // separately from that context.
     let registry = Registry::with_builtins();
-    let request = tentakit_core::ai::build_ask(&input, &registry, tentakit_core::ai::now());
-    let answer = provider.ask_with(&request.system, &prompt, &request.context)?;
+    let mode =
+        if agentic { tentakit_core::ai::AskMode::Agentic } else { tentakit_core::ai::AskMode::Plain };
+    let request = tentakit_core::ai::build_ask(&input, &registry, tentakit_core::ai::now(), mode);
+    let answer = if agentic {
+        // Agentic run: the web tools only — the CLI has no buffer to edit, so
+        // the editor actions are withheld and any staged edit is impossible.
+        let mut tools = crate::agent::tool_defs(&registry);
+        tools.retain(|t| !t.name.starts_with("editor."));
+        let mut staged = Vec::new();
+        let mut exec = |call: &tentakit_core::ai::ToolCall| {
+            crate::agent::exec_tool_call(&registry, &input, &config.ai, call, &mut staged)
+        };
+        // Narrate tool use on stderr so a piped stdout stays clean.
+        let mut events = |event: AgentEvent| {
+            if let AgentEvent::ToolCall { name, args } = event {
+                eprintln!("· {name} {args}");
+            }
+        };
+        provider.ask_agentic(
+            &request.system,
+            &prompt,
+            &request.context,
+            &tools,
+            &mut exec,
+            &mut events,
+            config.ai.agent_max_steps,
+        )?
+    } else {
+        provider.ask_with(&request.system, &prompt, &request.context)?
+    };
     emit(answer);
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Shared time humanising used by `jwt.decode` and `time.convert`: a UTC
 //! wall-clock string plus a coarse "N units ago / in N units" relative phrase.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 /// "2018-01-18 01:30 UTC".
 pub fn utc(dt: DateTime<Utc>) -> String {
@@ -48,3 +48,50 @@ fn magnitude(secs: i64) -> Option<String> {
     }
     None
 }
+
+/// Parse a human-written date/time into UTC, trying an ordered format table after
+/// trimming; `None` if nothing matches. Covers the pasted-clipboard and email
+/// forms that `from_date`'s strict ISO set rejects.
+///
+/// A naive parse (no offset) is read as UTC, matching `from_date`'s existing
+/// convention for `%Y-%m-%d %H:%M:%S`.
+pub fn parse_human(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+
+    // RFC2822 carries its own offset; honour it rather than assuming UTC.
+    if let Ok(dt) = DateTime::parse_from_rfc2822(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in DATETIME_FORMATS {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(Utc.from_utc_datetime(&naive));
+        }
+    }
+    for fmt in DATE_FORMATS {
+        if let Ok(date) = NaiveDate::parse_from_str(s, fmt) {
+            return Some(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?));
+        }
+    }
+    None
+}
+
+// `%B`, not `%b`: chrono's long-month specifier parses both the abbreviation and
+// the full name ("Jul" and "July"), whereas `%b` accepts only the abbreviation —
+// so a single entry covers both spellings. Month names match case-insensitively.
+const DATETIME_FORMATS: &[&str] = &[
+    "%B %d, %Y %I:%M:%S %p",
+    "%B %d, %Y %I:%M %p",
+    "%B %d, %Y, %I:%M:%S %p", // macOS copies the year with a trailing comma
+    "%B %d, %Y, %I:%M %p",
+    "%B %d, %Y %H:%M",
+    "%d %B %Y %I:%M:%S %p",
+    "%d %B %Y %I:%M %p",
+    "%d %B %Y, %I:%M %p",
+    "%d %B %Y %H:%M",
+    "%Y-%m-%d %H:%M",
+    // Slash dates are month-first only; day-first is ambiguous against these.
+    "%m/%d/%Y %I:%M %p",
+    "%m/%d/%Y %H:%M",
+];
+
+const DATE_FORMATS: &[&str] = &["%B %d, %Y", "%d %B %Y", "%m/%d/%Y"];

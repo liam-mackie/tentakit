@@ -3,6 +3,7 @@
 //! instant, and it's the fallback when AI is disabled.
 
 use crate::tool::Input;
+use crate::tools::timefmt;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
 
 #[derive(Debug, Clone)]
@@ -55,7 +56,7 @@ pub fn detect(input: &Input) -> Vec<Detection> {
             0.70,
         ));
     }
-    if is_iso_date(text) {
+    if is_date(text) {
         out.push(Detection::new("Date", "Convert", "time.convert", vec![], 0.60));
     }
     if let Some(conf) = base64_confidence(text) {
@@ -197,10 +198,14 @@ fn is_unix_timestamp(s: &str) -> bool {
     }
 }
 
-fn is_iso_date(s: &str) -> bool {
+/// Anything `time.convert` can turn into a timestamp: the ISO shapes plus every
+/// human format `timefmt::parse_human` now accepts. Whole-string match only —
+/// dates embedded in prose are left to the tool, not surfaced as a suggestion.
+fn is_date(s: &str) -> bool {
     DateTime::parse_from_rfc3339(s).is_ok()
         || NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").is_ok()
         || NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
+        || timefmt::parse_human(s).is_some()
 }
 
 /// Confidence for treating `s` as text-bearing Base64, or `None` to skip.
@@ -297,6 +302,22 @@ mod tests {
     fn iso_date() {
         assert_eq!(top("2018-01-18").unwrap().tool_id, "time.convert");
         assert_eq!(top("2018-01-18T01:30:22Z").unwrap().tool_id, "time.convert");
+    }
+
+    #[test]
+    fn human_date() {
+        let d = top("Jul 6, 2026 4:07 PM").unwrap();
+        assert_eq!(d.tool_id, "time.convert");
+        assert!((d.confidence - 0.60).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn prose_and_impossible_dates_are_not_dates() {
+        // A date embedded in a sentence is out of scope (extraction is not),
+        // and out-of-range fields must not sneak through as dates.
+        assert!(!ids("Jul 6, 2026 4:07 PM is when we met").contains(&"time.convert"));
+        assert!(!ids("May 100, 2026").contains(&"time.convert"));
+        assert!(!ids("12/45/2026").contains(&"time.convert"));
     }
 
     #[test]

@@ -35,17 +35,48 @@ const PRECOMPUTE_MIN_CONFIDENCE: f32 = 0.6;
 /// At most this many tools are pre-run, highest-confidence first.
 const MAX_PRECOMPUTED_TOOLS: usize = 2;
 
-/// Identity and guidance. Kept terse: the value is in the facts under CONTEXT,
-/// and a 0.5B model follows short instructions better than long ones.
+/// Identity and guidance for the plain ask. Kept terse: the value is in the
+/// facts under CONTEXT, and a 0.5B model follows short instructions better
+/// than long ones.
 const SYSTEM: &str = "You are Tentakit's assistant, embedded in a developer toolkit. \
 Answer concisely about the text the developer gives you. Ground your answer in the facts \
 under CONTEXT below — they are authoritative and current, so rely on them instead of your \
 own assumptions (for instance, use the current time given rather than guessing it). If the \
 facts don't settle the question, say so. No preamble.";
 
+/// Identity and guidance for the agentic ask. The point of the loop is acting
+/// on the editor, so the prompt leads with it — the most common failure of a
+/// prompt-less loop is the model describing an edit instead of making it.
+const AGENT_SYSTEM: &str = "You are Tentakit's assistant, embedded in a developer toolkit, \
+working on the text open in the developer's editor (shown under CONTEXT as \"Editor \
+content\"). Act, don't advise: when asked to change, fix, convert, transform, or rewrite \
+the text, call editor.replace with the complete new text (or editor.insert to add at the \
+cursor) — do not answer with instructions or echo the result as prose. Use web.search and \
+web.fetch when the answer needs facts from the web. Ground answers in the facts under \
+CONTEXT — they are authoritative and current. When you are done, answer with one or two \
+short sentences on what you did or found. No preamble.";
+
+/// Which flavour of ask a request is built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskMode {
+    /// Answer from pre-computed ground truth; the model calls no tools, so
+    /// detected tools are pre-run and the full catalogue is named for context.
+    Plain,
+    /// The model calls tools itself. Nothing is pre-computed (it should reach
+    /// for the tools), and the registry catalogue is *not* named — the model's
+    /// real tools arrive natively from the provider, and listing app tools it
+    /// can't call only tempts it to try them.
+    Agentic,
+}
+
 /// Assemble the system prompt and context for asking about `input`. `now` is
 /// injected so the "current time" facts are deterministic under test.
-pub fn build_ask(input: &str, registry: &Registry, now: DateTime<Utc>) -> AskRequest {
+pub fn build_ask(
+    input: &str,
+    registry: &Registry,
+    now: DateTime<Utc>,
+    mode: AskMode,
+) -> AskRequest {
     let mut ctx = String::from("CONTEXT\n\n");
 
     // Current time, three ways — the fact the model most reliably invents.
@@ -59,19 +90,26 @@ pub fn build_ask(input: &str, registry: &Registry, now: DateTime<Utc>) -> AskReq
 
     ctx.push_str(&format!("\nPlatform: {}\n", std::env::consts::OS));
 
-    ctx.push_str(&format!("\nAvailable tools: {}\n", tool_names(registry)));
+    if mode == AskMode::Plain {
+        ctx.push_str(&format!("\nAvailable tools: {}\n", tool_names(registry)));
 
-    // Pre-run whatever the heuristics recognise so the model reasons over the
-    // decoded result, not the raw blob.
-    for (name, body) in precompute(input, registry) {
-        ctx.push_str(&format!("\nPre-computed by {name}:\n{body}\n"));
+        // Pre-run whatever the heuristics recognise so the model reasons over
+        // the decoded result, not the raw blob.
+        for (name, body) in precompute_tools(input, registry) {
+            ctx.push_str(&format!("\nPre-computed by {name}:\n{body}\n"));
+        }
     }
 
     // The input itself goes last, so it sits freshest in the model's context.
+    // For the agent it is labelled as what it is — the document its editor
+    // tools act on — not generic "user input".
     let trimmed = input.trim();
     if !trimmed.is_empty() {
         let (clipped, truncated) = super::clip(trimmed, MAX_ASK_INPUT_CHARS);
-        ctx.push_str("\nUser input:\n");
+        ctx.push_str(match mode {
+            AskMode::Plain => "\nUser input:\n",
+            AskMode::Agentic => "\nEditor content (what editor.replace acts on):\n",
+        });
         ctx.push_str(clipped);
         if truncated {
             ctx.push_str("\n[input truncated]");
@@ -79,7 +117,11 @@ pub fn build_ask(input: &str, registry: &Registry, now: DateTime<Utc>) -> AskReq
         ctx.push('\n');
     }
 
-    AskRequest { system: SYSTEM.to_string(), context: ctx }
+    let system = match mode {
+        AskMode::Plain => SYSTEM,
+        AskMode::Agentic => AGENT_SYSTEM,
+    };
+    AskRequest { system: system.to_string(), context: ctx }
 }
 
 /// The current instant, for callers (like the CLI) that want to feed
@@ -96,7 +138,7 @@ fn tool_names(registry: &Registry) -> String {
 /// Run the heuristically-detected tools over `input` and return
 /// `(tool name, truncated output body)` for each. Highest-confidence first,
 /// capped, deduped by tool, and best-effort: any tool error is skipped silently.
-fn precompute(input: &str, registry: &Registry) -> Vec<(String, String)> {
+fn precompute_tools(input: &str, registry: &Registry) -> Vec<(String, String)> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -215,7 +257,25 @@ mod tests {
     }
 
     fn build(input: &str) -> AskRequest {
-        build_ask(input, &Registry::with_builtins(), fixed_now())
+        build_ask(input, &Registry::with_builtins(), fixed_now(), AskMode::Plain)
+    }
+
+    #[test]
+    fn agentic_mode_drops_precompute_and_the_registry_catalogue() {
+        // The agentic path gets no pre-run tool output and no registry tool
+        // list (its real tools arrive natively from the provider); the time and
+        // platform grounding and the buffer text remain, labelled as the
+        // document the editor tools act on.
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let req = build_ask(jwt, &Registry::with_builtins(), fixed_now(), AskMode::Agentic);
+        let c = &req.context;
+        assert!(!c.contains("Pre-computed by"), "precompute should be skipped: {c}");
+        assert!(!c.contains("Available tools:"), "registry catalogue must not leak: {c}");
+        assert!(c.contains("Current time:"));
+        assert!(c.contains("Editor content"));
+        assert!(!c.contains("User input:"));
+        // The system prompt tells the model to act via editor.replace.
+        assert!(req.system.contains("editor.replace"), "agent guidance missing: {}", req.system);
     }
 
     #[test]

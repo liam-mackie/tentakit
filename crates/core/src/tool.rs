@@ -225,6 +225,12 @@ pub trait Tool: Send + Sync {
     fn ai_excluded(&self) -> bool {
         false
     }
+    /// Whether this tool exists only for the agentic `ask` loop to call, never for
+    /// pasted-text classification. The `web.*` tools set this: the router must not
+    /// suggest "search the web" for a decoded blob, but the agent may reach for it.
+    fn agent_only(&self) -> bool {
+        false
+    }
     fn params(&self) -> Vec<ParamSpec> {
         Vec::new()
     }

@@ -23,13 +23,13 @@ impl Registry {
     }
 
     /// The `(id, name, description)` catalogue offered to the AI classifier. Tools
-    /// that opt out of AI (`ai_excluded`, e.g. `shell.run`) and the AI tools
-    /// themselves are left out, so the model can only ever route to a safe,
-    /// side-effect-free transform.
+    /// that opt out of AI (`ai_excluded`, e.g. `shell.run`) and tools that exist
+    /// only for the agentic loop (`agent_only`, e.g. `web.*`) are left out, so the
+    /// router can only ever route to a safe, side-effect-free transform.
     pub fn classifier_candidates(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         self.tools
             .iter()
-            .filter(|t| !t.ai_excluded())
+            .filter(|t| !t.ai_excluded() && !t.agent_only())
             .map(|t| (t.id(), t.name(), t.description()))
             .collect()
     }

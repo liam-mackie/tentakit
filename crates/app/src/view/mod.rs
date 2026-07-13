@@ -1,8 +1,10 @@
 //! The window's views, split by region. Each renders from `&App` state and
 //! emits `crate::app::Message`; colour comes from `crate::theme`.
 
+use std::sync::OnceLock;
+
 use iced::alignment::Vertical;
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, button, column, container, row, svg, text};
 use iced::{Color, Element, Length};
 use tentakit_core::RowStatus;
 
@@ -16,6 +18,40 @@ pub mod palette;
 pub mod popup;
 pub mod settings;
 pub mod statusbar;
+
+/// The tentacle logo mark (Claude Design, Ink direction). `currentColor`, so
+/// callers tint it from the tokens via [`brand_svg`].
+fn brand_mark() -> svg::Handle {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            svg::Handle::from_memory(
+                include_bytes!("../../../../assets/brand/tentakit-mark.svg").as_slice(),
+            )
+        })
+        .clone()
+}
+
+/// The larger empty-state framing of the mark, for the editor watermark.
+fn brand_emptystate() -> svg::Handle {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            svg::Handle::from_memory(
+                include_bytes!("../../../../assets/brand/tentakit-emptystate.svg").as_slice(),
+            )
+        })
+        .clone()
+}
+
+/// A brand SVG at `size`, tinted `color` (the assets are `currentColor`).
+fn brand_svg(handle: svg::Handle, size: f32, color: Color) -> Element<'static, Message> {
+    svg(handle)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .into()
+}
 
 fn divider(t: Tokens) -> Element<'static, Message> {
     container(Space::new())

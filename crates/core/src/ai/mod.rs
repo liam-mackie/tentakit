@@ -1,20 +1,24 @@
 //! AI providers. Heuristics (see `detect`) run first; AI handles the fuzzy
 //! cases and the free-form "ask about this" flow. One trait, swappable backends:
-//! a fully local `Builtin` runner (a small model bundled at the user's request)
-//! and a `Remote` OpenAI-compatible server (covering LM Studio, oMLX, vLLM, and
-//! hosted APIs).
+//! a fully local `Builtin` runner (a small model bundled at the user's request),
+//! an `OpenAi`-compatible chat-completions server (covering LM Studio, oMLX,
+//! vLLM, and hosted OpenAI), and the native `Anthropic` Messages API.
 
 pub mod catalog;
 pub mod download;
 
+mod anthropic;
 mod builtin;
 mod context;
 mod remote;
 
+pub use anthropic::Anthropic;
 pub use builtin::Builtin;
 pub use catalog::{ModelSpec, Role};
-pub use context::{build_ask, now, AskRequest};
-pub use remote::{PingError, PingReport, Remote};
+pub use context::{build_ask, now, AskMode, AskRequest};
+pub use remote::Remote;
+
+use std::time::Duration;
 
 use std::path::PathBuf;
 use std::sync::Once;
@@ -45,6 +49,76 @@ pub enum AiError {
     Load(String),
 }
 
+/// One tool offered to the agentic `ask` loop: a name the model calls, a line of
+/// guidance, and a JSON-Schema object describing its arguments. The caller builds
+/// these from the registry (and the app's `web.*` / `editor.*` actions).
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub params_schema: serde_json::Value,
+}
+
+/// A tool invocation the model asked for: the tool `name` and its parsed
+/// `arguments` (an object, or `Null` when the model sent nothing parseable).
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+/// What running a [`ToolCall`] produced, fed back to the model as the tool turn.
+/// Failures are content too — the model reads the error and can adjust or give up.
+#[derive(Debug, Clone)]
+pub struct ToolCallResult {
+    pub content: String,
+}
+
+/// One step of the agentic loop, surfaced live so the UI can show what the
+/// model is doing (its thinking, each tool call, each result) while the loop
+/// runs. Providers emit these through the `events` sink of
+/// [`Provider::ask_agentic`]; the final answer is still the return value.
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    /// Reasoning the model surfaced before acting: Anthropic thinking blocks,
+    /// an OpenAI-compatible server's `reasoning_content`, `<think>…</think>`
+    /// spans, or plain assistant prose accompanying a tool call.
+    Thinking(String),
+    /// The model asked for a tool, with its arguments rendered as JSON.
+    ToolCall { name: String, args: String },
+    /// What the tool returned (errors included — the model reads those too).
+    ToolResult { name: String, content: String },
+}
+
+/// The outcome of a successful connection test against a remote provider.
+#[derive(Debug, Clone)]
+pub struct PingReport {
+    /// Wall-clock time from sending the request to receiving the full response.
+    pub round_trip: Duration,
+    /// The model id the server reported, when the response carried one.
+    pub model: Option<String>,
+}
+
+/// Why a connection test failed, split so the UI can give a targeted hint
+/// rather than a single opaque string.
+#[derive(Debug, thiserror::Error)]
+pub enum PingError {
+    #[error("could not connect to the AI server (is it running, and is the URL right?)")]
+    Connect,
+    #[error("the AI server timed out")]
+    Timeout,
+    #[error("unauthorized (HTTP 401) — check the API key")]
+    Unauthorized,
+    #[error("not found (HTTP 404) — check the base URL")]
+    NotFound,
+    #[error("server returned HTTP {status}{detail}")]
+    Http { status: u16, detail: String },
+    #[error("could not parse the server response: {0}")]
+    Parse(String),
+    #[error("request failed: {0}")]
+    Transport(String),
+}
+
 /// A blocking AI provider. Fine to call directly on the CLI path; the UI will
 /// call these off the main thread so the event loop never stalls.
 pub trait Provider: Send + Sync {
@@ -62,6 +136,31 @@ pub trait Provider: Send + Sync {
         input: &str,
         tools: &[(&str, &str, &str)],
     ) -> Result<Vec<Suggestion>, AiError>;
+
+    /// Answer `question` while allowed to call `tools`, driving a multi-round
+    /// loop: the model requests a tool, `exec` runs it, the result feeds back,
+    /// repeat up to `max_steps`, then a final answer. `exec` is the caller's
+    /// executor (it runs the tool and records any side effects it wants);
+    /// `events` receives each step (thinking, calls, results) as it happens so
+    /// the UI can narrate the loop live.
+    ///
+    /// The default ignores `tools` and answers in one shot, so a provider that
+    /// can't tool-call still works; `Remote`/`Anthropic` (native tool-calls)
+    /// and `Builtin` (Qwen's prompted protocol on the Coder models) override it.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_agentic(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        tools: &[ToolDef],
+        exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
+        events: &mut dyn FnMut(AgentEvent),
+        max_steps: usize,
+    ) -> Result<String, AiError> {
+        let _ = (tools, exec, events, max_steps);
+        self.ask_with(system, question, context)
+    }
 }
 
 /// Which backend answers AI queries when AI is enabled. The "off" state lives
@@ -72,9 +171,11 @@ pub enum ProviderKind {
     /// Fully local: a small model bundled at the user's request. Offline-first.
     #[default]
     Builtin,
-    /// Any OpenAI-compatible chat endpoint (oMLX, LM Studio, vLLM, or a hosted
-    /// API).
+    /// Any OpenAI-compatible chat endpoint (oMLX, LM Studio, vLLM, or hosted
+    /// OpenAI).
     Remote,
+    /// The Anthropic Messages API.
+    Anthropic,
 }
 
 /// A fully-specified provider choice, ready to build. The app holds this as
@@ -86,6 +187,7 @@ pub enum ProviderConfig {
     /// the default. Classification always uses the 0.5B regardless.
     BuiltinAsk { models_dir: PathBuf, ask_model_id: String },
     Remote { base_url: String, model: String, api_key: Option<String> },
+    Anthropic { base_url: String, model: String, api_key: String },
 }
 
 impl ProviderConfig {
@@ -93,6 +195,7 @@ impl ProviderConfig {
         match self {
             ProviderConfig::BuiltinAsk { .. } => ProviderKind::Builtin,
             ProviderConfig::Remote { .. } => ProviderKind::Remote,
+            ProviderConfig::Anthropic { .. } => ProviderKind::Anthropic,
         }
     }
 
@@ -104,6 +207,9 @@ impl ProviderConfig {
             }
             ProviderConfig::Remote { base_url, model, api_key } => {
                 Box::new(Remote::new(base_url, model, api_key))
+            }
+            ProviderConfig::Anthropic { base_url, model, api_key } => {
+                Box::new(Anthropic::new(base_url, model, api_key))
             }
         }
     }

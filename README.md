@@ -129,7 +129,7 @@ running platform's style (`⌘K` on macOS, `Ctrl+K` on Windows/Linux).
 |---|---|
 | ⌘K | Toggle the command palette |
 | `?` (start of empty palette query) | Enter ask mode — the `?` becomes an "Ask" badge; ⏎ sends the question with the tab/selection as context; Backspace on the empty field (or Esc) leaves |
-| ⌘⏎ | Open the action popup for the primary suggestion |
+| ⌘⏎ | Open the action popup for the primary suggestion; press again once the output panel shows a fresh, successful result to commit that output into the editor (also the panel's "Replace" button) |
 | ⌘1 … ⌘3 | Open/switch the popup to detection N |
 | ⏎ / ⇥ / ⌘C (popup open) | Replace / insert at cursor / copy the selected result |
 | ⌘T / ⌘W | New / close tab |
@@ -161,15 +161,30 @@ file all resolve to sensible values without failing to boot. Schema:
 theme = "system"
 
 [ai]
-# "off" (default), "builtin", or "remote"
+# "off" (default), "builtin", "openai", or "anthropic"
 provider = "off"
 # built-in: which catalogue model answers `ask` (see AI below). Classification
 # always uses the 0.5B regardless; an unknown or not-downloaded id falls back to it.
 builtin_ask_model = "qwen2.5-0.5b-instruct"
-# remote: any OpenAI-compatible server — oMLX, LM Studio
-remote_endpoint = "http://localhost:11434/v1"
-remote_model = "llama3.2"
-remote_api_key = ""   # optional, sent as a bearer token; stored in plaintext
+# openai: any OpenAI-compatible server — oMLX, LM Studio, or hosted OpenAI
+openai_endpoint = "http://localhost:11434/v1"
+openai_model = "llama3.2"
+openai_api_key = ""   # optional, sent as a bearer token; stored in plaintext
+# anthropic: the Anthropic Messages API
+anthropic_endpoint = "https://api.anthropic.com"
+anthropic_model = "claude-opus-4-8"
+anthropic_api_key = ""   # required; sent as x-api-key; stored in plaintext
+
+# Agentic Ask: `?` runs tools whenever the provider can call them — OpenAI and
+# Anthropic natively, the built-in on a downloaded Coder model (the 0.5B can't
+# tool-call and answers plainly). The agent's catalogue is fixed and small:
+# editor.replace / editor.insert to act on the tab, web.search / web.fetch to
+# gather facts.
+agent_apply_mode = "propose"        # "propose" (review then Apply) or "auto"
+agent_max_steps = 6                 # tool-call round-trips before it must answer
+web_search_backend = "duckduckgo"   # "duckduckgo" (keyless), "brave", or "tavily"
+web_search_api_key = ""             # required for brave/tavily
+show_agent_trace = true             # narrate thinking + tool calls in the panel
 
 # Rebind any action; omit one to keep its default. A value is a single chord
 # string OR an array of them (bind several chords to one action). Tokens:
@@ -300,6 +315,7 @@ status-bar counts.
 | `TENTAKIT_VIEW=editor\|settings` | Pick the screen |
 | `TENTAKIT_INPUT=<text>` | Pre-load the active tab |
 | `TENTAKIT_RUN=<tool_id>` | Run a tool on the input after load |
+| `TENTAKIT_REPLACE=1` | After `TENTAKIT_RUN`, commit its output back into the editor — a headless stand-in for ⌘⏎ that exercises the replace-with-output path |
 | `TENTAKIT_PALETTE=1` | Open the command palette |
 | `TENTAKIT_RENAME=1` | Open the active tab's inline rename input |
 | `TENTAKIT_SAVE_TO=<path>` | Save the active tab there at boot (stand-in for ⌘⇧S) |

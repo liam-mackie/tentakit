@@ -57,10 +57,22 @@ pub fn tab_bar(app: &App, t: Tokens) -> Element<'_, Message> {
     .padding(pad(6.0, 10.0))
     .style(theme::hint_button(t));
 
-    let gear = button(icon(icons::SETTINGS, 16.0).color(t.fg_muted))
-        .on_press(Message::OpenSettings)
-        .padding(pad(6.0, 8.0))
-        .style(theme::icon_button(t));
+    // While the settings screen is showing, the gear is the "selected tab":
+    // it takes the active-tab treatment and the tabs release theirs, so the
+    // bar always points at what the window is actually showing.
+    let settings_open = app.settings_open();
+    let gear = button(
+        icon(icons::SETTINGS, 16.0).color(if settings_open { t.accent } else { t.fg_muted }),
+    )
+    .on_press(Message::OpenSettings)
+    .padding(pad(6.0, 8.0))
+    .style(move |th, status| {
+        if settings_open {
+            theme::tab(t, true)(th, status)
+        } else {
+            theme::icon_button(t)(th, status)
+        }
+    });
 
     // The tab strip scrolls horizontally when it outgrows its width, so a narrow
     // window or many tabs never pushes the ⌘K hint and gear off the right edge.
@@ -81,7 +93,9 @@ pub fn tab_bar(app: &App, t: Tokens) -> Element<'_, Message> {
 
 fn tab_item(app: &App, t: Tokens, i: usize) -> Element<'_, Message> {
     let tab = &app.tabs[i];
-    let active = i == app.active;
+    // No tab reads as selected while settings covers the editor — the gear
+    // carries the selection instead, and clicking any tab returns here.
+    let active = i == app.active && !app.settings_open();
 
     // The active tab's title is one of three things: an inline rename input, a
     // click-to-rename label, or (when inactive) a plain label. The input captures
@@ -125,18 +139,39 @@ fn tab_item(app: &App, t: Tokens, i: usize) -> Element<'_, Message> {
         .into()
 }
 
-/// The editor plus its caret overlay (chip or popup), as one `Fill` stack.
+/// The editor plus its brand watermark and caret overlay (chip or popup), as
+/// one `Fill` stack.
 ///
-/// The stack's shape is kept STABLE across frames: the editor is always layer 0
-/// and the overlay is always layer 1 — an inert, empty placeholder when there
-/// is nothing to show. Were the node to flip between a bare `container` and a
-/// `stack` as a chip appears, iced's tag-based tree diffing would rebuild the
-/// editor's subtree and reset its widget state, dropping focus and the caret
-/// mid-paste. A fixed two-layer stack means only layer 1 ever rebuilds.
+/// The stack's shape is kept STABLE across frames: the editor is always layer
+/// 0, the empty-state watermark layer 1, and the overlay layer 2 — each an
+/// inert, empty placeholder when there is nothing to show. Were a node to flip
+/// between a bare `container` and a `stack` as a chip appears, iced's
+/// tag-based tree diffing would rebuild the editor's subtree and reset its
+/// widget state, dropping focus and the caret mid-paste. A fixed three-layer
+/// stack means only layers 1 and 2 ever rebuild.
 pub fn editor_area(app: &App, t: Tokens) -> Element<'_, Message> {
     let body = container(editor(app, t)).width(Length::Fill).height(Length::Fill);
     let overlay = caret_overlay(app, t).unwrap_or_else(|| Space::new().into());
-    stack![body, overlay].width(Length::Fill).height(Length::Fill).into()
+    stack![body, watermark(app, t), overlay].width(Length::Fill).height(Length::Fill).into()
+}
+
+/// The faint tentacle mark centred behind an empty tab's placeholder — the
+/// paste box's one brand moment, gone the instant there is content. It draws
+/// over the editor canvas but captures no events, so clicks still land in the
+/// editor beneath it.
+fn watermark(app: &App, t: Tokens) -> Element<'_, Message> {
+    if !app.active_tab().content.text().trim().is_empty() {
+        return Space::new().into();
+    }
+    // The svg tint ignores the alpha channel, so faintness is baked in as an
+    // opaque blend toward the canvas — the same trick the chip uses via `mix`.
+    let tint = t.mix(t.bg0, t.fg_faint, 0.16);
+    container(super::brand_svg(super::brand_emptystate(), 240.0, tint))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
 }
 
 /// The editor filling the body. While the popup is open the editor is made inert
@@ -148,7 +183,7 @@ pub fn editor(app: &App, t: Tokens) -> Element<'_, Message> {
     let keymap = app.keymap();
     let base = text_editor(&tab.content)
         .id(EDITOR_ID)
-        .placeholder("Paste or type — a JWT, some JSON, a URL, a timestamp…")
+        .placeholder("Paste or type…")
         .on_action(Message::TabEdited)
         .key_binding(move |kp| editor_key_binding(kp, popup_open, keymap))
         .line_numbers(true)

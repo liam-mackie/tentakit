@@ -20,14 +20,15 @@ use iced::{
     Theme, window,
 };
 use tentakit_core::ai::{
-    Builtin, ModelSpec, PingError, PingReport, ProviderConfig, ProviderKind, Remote, Suggestion,
-    build_ask, catalog, download, now as ai_now,
+    AgentEvent, Anthropic, AskMode, Builtin, ModelSpec, PingError, PingReport, ProviderConfig,
+    ProviderKind, Remote, Suggestion, ToolCall, build_ask, catalog, download, now as ai_now,
 };
 use tentakit_core::detect::{detect, extract_for_tool};
 use tentakit_core::{Detection, Input, Output, ParamSpec, Params, Registry, RowStatus};
 use tray_icon::TrayIcon;
 
-use crate::config::{self, AiProvider, Config, ThemePref};
+use crate::agent::{self, StagedEdit};
+use crate::config::{self, AiProvider, ApplyMode, Config, ThemePref, WebBackend};
 use crate::history::{EditKind, History, Snapshot};
 use crate::keys::{Action, Chord, Keymap};
 use crate::persist::{self, TabStore};
@@ -197,11 +198,13 @@ fn structural_key(key: &Key, m: Modifiers) -> Option<Message> {
         Key::Named(Named::Escape) => Some(Message::Escape),
         Key::Named(Named::ArrowUp) => Some(Message::PaletteMove(-1)),
         Key::Named(Named::ArrowDown) => Some(Message::PaletteMove(1)),
-        // Enter / Tab drive the action popup when it owns the keyboard; the
-        // handlers are inert when it is closed, so the editor still inserts a
-        // newline or tab normally.
+        // Enter drives the action popup when it owns the keyboard; the handler
+        // is inert when it is closed, so the editor still inserts a newline.
         Key::Named(Named::Enter) if !m.command() => Some(Message::PopupAct(PopupAction::Replace)),
-        Key::Named(Named::Tab) if !m.control() => Some(Message::PopupAct(PopupAction::Insert)),
+        // Plain Tab always hands the keyboard back to the editor (closing
+        // settings/palette on the way); with the popup open it inserts the
+        // selected candidate instead. Ctrl+Tab falls through to tab cycling.
+        Key::Named(Named::Tab) if !m.control() => Some(Message::FocusEditor),
         // ⌘C copies the selected popup row's value; inert when the popup is
         // closed. Kept structural (not rebindable) as a popup-internal key.
         Key::Character(c)
@@ -393,6 +396,10 @@ pub(crate) struct ToolRun {
     /// failed and an AI run fell back to a substring. Drives the popup note and
     /// makes Replace target just that fragment.
     pub extracted: Option<String>,
+    /// The owning tab's `rev` at the moment this run was built. `run.rev ==
+    /// tab.rev` means the buffer is untouched since, which gates ⌘⏎
+    /// replace-with-output on a result that still matches what's on screen.
+    pub rev: u64,
 }
 
 /// A free-form "Ask AI" run bound to a tab: the question, which provider is
@@ -403,9 +410,20 @@ pub(crate) struct AskRun {
     /// Monotonic per-dispatch id, the staleness fence for late worker results.
     pub id: u64,
     pub question: String,
-    /// "Built-in" or "Remote" — echoed in the panel header.
+    /// "Built-in", "OpenAI", or "Anthropic" — echoed in the panel header.
     pub provider: &'static str,
     pub state: AskState,
+    /// Buffer edits the agent proposed, awaiting the user's Apply in `Propose`
+    /// mode. Empty for a plain ask and after applying/discarding.
+    pub staged: Vec<StagedEdit>,
+    /// The agentic loop's live narration — thinking, tool calls, results — in
+    /// arrival order. Streaming thinking arrives as many small `Thinking`
+    /// entries; the view coalesces consecutive ones.
+    pub trace: Vec<AgentEvent>,
+    /// Whether the trace is currently displayed. Starts as the user's "Show
+    /// activity" setting so a running ask narrates live, auto-collapses when
+    /// the answer lands, and the panel-header toggle flips it any time.
+    pub trace_open: bool,
 }
 
 pub(crate) enum AskState {
@@ -604,7 +622,6 @@ pub(crate) struct App {
     pub(crate) detections_from_ai: bool,
     detect_pending: bool,
     last_edit: Instant,
-    last_tool: Option<String>,
 
     /// Where the built-in model lives (`data_dir/models`) and whether both files
     /// are present. `model_ready` is cached and refreshed on download/remove.
@@ -705,6 +722,9 @@ pub(crate) enum Message {
 
     RunDetection(usize),
     RunPrimary,
+    /// Commit the panel run's output into the editor (⌘⏎ when the run is fresh
+    /// and successful, or the header "Replace" button). Inert otherwise.
+    ReplaceWithOutput,
     RunTool(String),
     SetParam(String, String),
     CopyOutput,
@@ -733,10 +753,12 @@ pub(crate) enum Message {
     CycleTheme,
     SetTheme(ThemePref),
     SetAiProvider(AiProvider),
+    /// Edit the *selected* remote provider's fields — OpenAI or Anthropic,
+    /// whichever the provider segment currently shows.
     SetRemoteEndpoint(String),
     SetRemoteModel(String),
     SetRemoteApiKey(String),
-    /// Probe the configured Remote endpoint (the settings "Test" button).
+    /// Probe the configured remote endpoint (the settings "Test" button).
     TestRemote,
     /// A background ping finished; applied only if it is still the current test.
     RemoteTested { id: u64, result: Result<PingReport, String> },
@@ -756,6 +778,33 @@ pub(crate) enum Message {
     /// A background ask finished. Applied only if tab `tab_id` still holds a
     /// pending ask with this `id`; otherwise dropped (superseded or closed).
     AskAnswered { tab_id: u64, id: u64, result: Result<String, String> },
+    /// A background agentic ask finished, carrying the answer and any buffer edits
+    /// the agent staged. Same staleness fence as [`Message::AskAnswered`]; the
+    /// staged edits are applied now (Auto) or held for the user (Propose).
+    AgentAnswered {
+        tab_id: u64,
+        id: u64,
+        result: Result<String, String>,
+        staged: Vec<StagedEdit>,
+    },
+    /// One live step of a running agentic ask (thinking, a tool call, a
+    /// result). Appended to the pending ask's trace under the same staleness
+    /// fence as [`Message::AgentAnswered`].
+    AgentProgress { tab_id: u64, id: u64, event: AgentEvent },
+    /// Expand/collapse the active tab's ask trace (the panel-header toggle).
+    ToggleAskTrace,
+    /// Apply the active tab's staged agent edits (the Apply affordance).
+    ApplyAgentEdits,
+    /// Drop the active tab's staged agent edits without applying (Discard).
+    DiscardAgentEdits,
+    SetAgentApplyMode(ApplyMode),
+    SetWebBackend(WebBackend),
+    SetWebSearchApiKey(String),
+    /// Show or hide the agent's thinking/tool-call trace in the ask panel.
+    SetShowAgentTrace(bool),
+    /// Plain Tab: hand the keyboard back to the editor from anywhere (the
+    /// popup, when open, claims it for inserting the selected candidate).
+    FocusEditor,
 
     /// A raw key press from the event stream: resolved against the keymap (or the
     /// fixed structural keys, or the settings recorder) in [`App::on_key`].
@@ -823,6 +872,10 @@ impl App {
         // the answer surface.
         let ask_boot = std::env::var("TENTAKIT_ASK").ok().filter(|q| !q.trim().is_empty());
         let popup_boot = std::env::var("TENTAKIT_POPUP").as_deref() == Ok("1");
+        // TENTAKIT_REPLACE=1 fires the replace-with-output commit after the boot
+        // TENTAKIT_RUN completes (a headless stand-in for the second ⌘⏎), so the
+        // capture/dev harness can exercise the replace path.
+        let replace_boot = std::env::var("TENTAKIT_REPLACE").as_deref() == Ok("1");
         // TENTAKIT_SAVE_TO=<path> saves the active tab there at boot (the deterministic
         // stand-in for ⌘S, since the native dialog can't run headless); it exercises
         // the save flow and its status-bar flash for the capture harness.
@@ -927,7 +980,6 @@ impl App {
             detections_from_ai: false,
             detect_pending: false,
             last_edit: Instant::now(),
-            last_tool: None,
             ai_models_dir,
             model_ready,
             download: None,
@@ -971,6 +1023,11 @@ impl App {
         app.recompute_detections();
         if let Some(tool_id) = boot_run.filter(|_| !input.is_empty()) {
             app.run_tool(&tool_id, &[]);
+        }
+        // TENTAKIT_REPLACE commits that run's output straight back into the
+        // editor (the returned task is `Task::none()`, so nothing to schedule).
+        if replace_boot {
+            let _ = app.replace_with_output();
         }
         // TENTAKIT_POPUP opens the caret popup on the primary detection so the
         // capture harness can exercise it (pairs with TENTAKIT_INPUT/_RUN).
@@ -1126,6 +1183,10 @@ impl App {
             Message::SelectTab(i) => {
                 if i < self.tabs.len() {
                     self.active = i;
+                    // Clicking a tab is also the way out of Settings: the tab
+                    // bar stays visible there, so selecting must land you back
+                    // in the editor rather than silently switching underneath.
+                    self.screen = ViewKind::Editor;
                     self.index_dirty = true;
                     self.recompute_detections();
                 }
@@ -1209,11 +1270,19 @@ impl App {
                 Task::none()
             }
             Message::RunPrimary => {
-                // ⌘⏎ commits the popup if it is open, otherwise opens it on the
-                // primary detection; failing both, it re-runs the last tool into
-                // the full panel.
+                // ⌘⏎ commits the popup if it is open, otherwise commits a fresh
+                // panel result into the editor, otherwise opens the popup on the
+                // primary detection; with a stale panel it re-runs that tool on
+                // the edited input. Anything else is a deliberate no-op —
+                // resurrecting the last-run tool here proved surprising.
                 if self.popup.is_some() {
                     return self.popup_act(PopupAction::Replace);
+                }
+                // A fresh, successful panel run commits its output — the second tap
+                // of ⌘⏎ (the first ran the suggestion). An edit since it ran fails
+                // the freshness gate, so ⌘⏎ falls through to running the new one.
+                if self.can_replace_output() {
+                    return self.replace_with_output();
                 }
                 if !self.detections.is_empty() {
                     self.open_popup_for(0);
@@ -1222,11 +1291,10 @@ impl App {
                     let ai = run.ai_origin;
                     let params = run.params.clone();
                     self.run_with_params_ai(&id, params, ai);
-                } else if let Some(id) = self.last_tool.clone() {
-                    self.run_tool(&id, &[]);
                 }
                 Task::none()
             }
+            Message::ReplaceWithOutput => self.replace_with_output(),
             Message::RunTool(id) => {
                 self.run_from_catalog(&id);
                 Task::none()
@@ -1408,22 +1476,51 @@ impl App {
                 Task::none()
             }
             Message::SetRemoteEndpoint(value) => {
-                self.config.ai.remote_endpoint = value;
+                match self.config.ai.provider {
+                    AiProvider::Anthropic => self.config.ai.anthropic_endpoint = value,
+                    _ => self.config.ai.openai_endpoint = value,
+                }
                 self.config.save();
                 self.ping = None;
                 Task::none()
             }
             Message::SetRemoteModel(value) => {
-                self.config.ai.remote_model = value;
+                match self.config.ai.provider {
+                    AiProvider::Anthropic => self.config.ai.anthropic_model = value,
+                    _ => self.config.ai.openai_model = value,
+                }
                 self.config.save();
                 self.ai_dispatched = None;
                 self.ping = None;
                 Task::none()
             }
             Message::SetRemoteApiKey(value) => {
-                self.config.ai.remote_api_key = value;
+                match self.config.ai.provider {
+                    AiProvider::Anthropic => self.config.ai.anthropic_api_key = value,
+                    _ => self.config.ai.openai_api_key = value,
+                }
                 self.config.save();
                 self.ping = None;
+                Task::none()
+            }
+            Message::SetAgentApplyMode(mode) => {
+                self.config.ai.agent_apply_mode = mode;
+                self.config.save();
+                Task::none()
+            }
+            Message::SetWebBackend(backend) => {
+                self.config.ai.web_search_backend = backend;
+                self.config.save();
+                Task::none()
+            }
+            Message::SetWebSearchApiKey(value) => {
+                self.config.ai.web_search_api_key = value;
+                self.config.save();
+                Task::none()
+            }
+            Message::SetShowAgentTrace(on) => {
+                self.config.ai.show_agent_trace = on;
+                self.config.save();
                 Task::none()
             }
             Message::TestRemote => {
@@ -1544,6 +1641,71 @@ impl App {
                 }
                 self.copied = None;
                 Task::none()
+            }
+            Message::AgentProgress { tab_id, id, event } => {
+                // Same staleness fence as the terminal messages: only a still-
+                // pending ask with this exact id accumulates trace.
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && let Some(ask) = tab.ask.as_mut()
+                    && ask.id == id
+                    && matches!(ask.state, AskState::Pending)
+                {
+                    ask.trace.push(event);
+                }
+                Task::none()
+            }
+            Message::ToggleAskTrace => {
+                if let Some(ask) = self.tabs[self.active].ask.as_mut() {
+                    ask.trace_open = !ask.trace_open;
+                }
+                Task::none()
+            }
+            Message::AgentAnswered { tab_id, id, result, staged } => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    let landed = land_ask(&mut self.tabs[idx].ask, id, result);
+                    if landed && !staged.is_empty() {
+                        match self.config.ai.agent_apply_mode {
+                            ApplyMode::Auto => self.apply_staged(idx, &staged),
+                            ApplyMode::Propose => {
+                                if let Some(ask) = self.tabs[idx].ask.as_mut() {
+                                    ask.staged = staged;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.copied = None;
+                Task::none()
+            }
+            Message::ApplyAgentEdits => {
+                let staged = self.tabs[self.active]
+                    .ask
+                    .as_mut()
+                    .map(|a| std::mem::take(&mut a.staged))
+                    .unwrap_or_default();
+                self.apply_staged(self.active, &staged);
+                Task::none()
+            }
+            Message::DiscardAgentEdits => {
+                if let Some(ask) = self.tabs[self.active].ask.as_mut() {
+                    ask.staged.clear();
+                }
+                Task::none()
+            }
+            Message::FocusEditor => {
+                // With the popup open, Tab belongs to it: insert the candidate.
+                if self.popup.is_some() {
+                    return self.popup_act(PopupAction::Insert);
+                }
+                // Settings has its own fields to type into — Tab must not yank
+                // the user back to the editor from there.
+                if self.screen == ViewKind::Settings {
+                    return Task::none();
+                }
+                // Otherwise Tab means "get me back to typing": drop the palette
+                // and put the caret in the editor.
+                self.palette_open = false;
+                operation::focus(EDITOR_ID)
             }
             Message::WindowOpened(id) => {
                 self.window = Some(id);
@@ -1811,8 +1973,8 @@ impl App {
     }
 
     /// Resolve the enabled provider from config, or `None` when AI is off (or the
-    /// built-in model isn't downloaded / no remote model is set). The offline
-    /// principle lives here: no provider means nothing ever runs.
+    /// built-in model isn't downloaded / the endpoint isn't configured). The
+    /// offline principle lives here: no provider means nothing ever runs.
     fn provider_config(&self) -> Option<ProviderConfig> {
         match self.config.ai.provider {
             AiProvider::Off => None,
@@ -1823,12 +1985,22 @@ impl App {
                 models_dir: self.ai_models_dir.clone(),
                 ask_model_id: self.config.ai.builtin_ask_model.clone(),
             }),
-            AiProvider::Remote => {
-                let model = self.config.ai.remote_model.trim();
+            AiProvider::OpenAi => {
+                let model = self.config.ai.openai_model.trim();
                 (!model.is_empty()).then(|| ProviderConfig::Remote {
-                    base_url: self.config.ai.remote_endpoint.clone(),
+                    base_url: self.config.ai.openai_endpoint.clone(),
                     model: model.to_string(),
-                    api_key: some_if_set(&self.config.ai.remote_api_key),
+                    api_key: some_if_set(&self.config.ai.openai_api_key),
+                })
+            }
+            // The model has a real default, so the key is the "configured"
+            // signal for Anthropic.
+            AiProvider::Anthropic => {
+                let key = self.config.ai.anthropic_api_key.trim();
+                (!key.is_empty()).then(|| ProviderConfig::Anthropic {
+                    base_url: self.config.ai.anthropic_endpoint.clone(),
+                    model: self.config.ai.anthropic_model.trim().to_string(),
+                    api_key: key.to_string(),
                 })
             }
         }
@@ -1843,11 +2015,7 @@ impl App {
         // downloaded), don't even spawn the worker — an expected missing-
         // classifier state should be silent, not a once-per-boot stderr line
         // from a classify that would only fail with ModelMissing.
-        if !provider_classifies(
-            self.config.ai.provider,
-            self.model_ready,
-            &self.config.ai.remote_model,
-        ) {
+        if !provider_classifies(&self.config.ai, self.model_ready) {
             return;
         }
         let Some(cfg) = self.provider_config() else { return };
@@ -2115,8 +2283,15 @@ impl App {
             AiProvider::Builtin => {
                 if self.model_ready { AskAvail::Ready } else { AskAvail::ModelMissing }
             }
-            AiProvider::Remote => {
-                if self.config.ai.remote_model.trim().is_empty() {
+            AiProvider::OpenAi => {
+                if self.config.ai.openai_model.trim().is_empty() {
+                    AskAvail::RemoteUnset
+                } else {
+                    AskAvail::Ready
+                }
+            }
+            AiProvider::Anthropic => {
+                if self.config.ai.anthropic_api_key.trim().is_empty() {
                     AskAvail::RemoteUnset
                 } else {
                     AskAvail::Ready
@@ -2159,7 +2334,13 @@ impl App {
             return Task::none();
         }
         self.palette_open = false;
-        self.dispatch_ask(cfg, question);
+        // Ask is agentic whenever the provider can tool-call; the plain ask is
+        // the fallback for the local models that can't.
+        if self.agent_capable(&cfg) {
+            self.dispatch_agentic(cfg, question);
+        } else {
+            self.dispatch_ask(cfg, question);
+        }
         Task::none()
     }
 
@@ -2174,15 +2355,19 @@ impl App {
         let id = self.next_ask_id;
         self.next_ask_id += 1;
         let tab_id = self.active_tab().id;
-        let provider = match cfg.kind() {
-            ProviderKind::Builtin => "Built-in",
-            ProviderKind::Remote => "Remote",
-        };
-        let request = build_ask(&self.input_text(), &self.registry, ai_now());
+        let provider = provider_label(cfg.kind());
+        let request = build_ask(&self.input_text(), &self.registry, ai_now(), AskMode::Plain);
 
         self.tabs[self.active].output = None;
-        self.tabs[self.active].ask =
-            Some(AskRun { id, question: question.clone(), provider, state: AskState::Pending });
+        self.tabs[self.active].ask = Some(AskRun {
+            id,
+            question: question.clone(),
+            provider,
+            state: AskState::Pending,
+            staged: Vec::new(),
+            trace: Vec::new(),
+            trace_open: false,
+        });
         self.screen = ViewKind::Editor;
         self.copied = None;
 
@@ -2196,6 +2381,105 @@ impl App {
                 let _ = tx.unbounded_send(Message::AskAnswered { tab_id, id, result });
             }
         });
+    }
+
+    /// The agentic sibling of [`dispatch_ask`]: same enrichment and staleness
+    /// machinery, but the worker drives a tool-calling loop. Read state (the
+    /// input snapshot, the allowed tool catalogue) is captured here on the UI
+    /// thread and moved in; the tools run against a fresh registry inside the
+    /// worker, and any buffer edits ride back as `staged` for the UI thread to
+    /// apply (the worker can't touch the tabs).
+    fn dispatch_agentic(&mut self, cfg: ProviderConfig, question: String) {
+        let id = self.next_ask_id;
+        self.next_ask_id += 1;
+        let tab_id = self.active_tab().id;
+        let provider = provider_label(cfg.kind());
+        let input = self.input_text();
+        let request = build_ask(&input, &self.registry, ai_now(), AskMode::Agentic);
+        let tools = agent::tool_defs(&self.registry);
+        let ai = self.config.ai.clone();
+        let max_steps = self.config.ai.agent_max_steps;
+
+        self.tabs[self.active].output = None;
+        self.tabs[self.active].ask = Some(AskRun {
+            id,
+            question: question.clone(),
+            provider,
+            state: AskState::Pending,
+            staged: Vec::new(),
+            trace: Vec::new(),
+            // Narrate live per the user's setting; landing collapses it.
+            trace_open: self.config.ai.show_agent_trace,
+        });
+        self.screen = ViewKind::Editor;
+        self.copied = None;
+
+        let tx = WORKER_TX.get().cloned();
+        std::thread::spawn(move || {
+            let registry = Registry::with_builtins();
+            let provider = cfg.build();
+            let mut staged: Vec<StagedEdit> = Vec::new();
+            let result = {
+                let mut exec =
+                    |call: &ToolCall| agent::exec_tool_call(&registry, &input, &ai, call, &mut staged);
+                // Each step streams back through the worker channel so the
+                // pending panel narrates the loop live.
+                let progress_tx = tx.clone();
+                let mut events = move |event: AgentEvent| {
+                    if let Some(tx) = &progress_tx {
+                        let _ = tx.unbounded_send(Message::AgentProgress { tab_id, id, event });
+                    }
+                };
+                provider
+                    .ask_agentic(
+                        &request.system,
+                        &question,
+                        &request.context,
+                        &tools,
+                        &mut exec,
+                        &mut events,
+                        max_steps,
+                    )
+                    .map_err(|e| e.to_string())
+            };
+            if let Some(tx) = tx {
+                let _ = tx.unbounded_send(Message::AgentAnswered { tab_id, id, result, staged });
+            }
+        });
+    }
+
+    /// Whether the selected provider can drive the agentic loop: any endpoint
+    /// (OpenAI or Anthropic), or a built-in provider whose ask model is a Coder
+    /// (`Role::Ask`) model. The bundled 0.5B (`Role::Classify`) can't tool-call
+    /// reliably, so it stays on the plain ask path.
+    fn agent_capable(&self, cfg: &ProviderConfig) -> bool {
+        match cfg {
+            ProviderConfig::Remote { .. } | ProviderConfig::Anthropic { .. } => true,
+            ProviderConfig::BuiltinAsk { ask_model_id, .. } => {
+                ModelSpec::by_id(ask_model_id).role == catalog::Role::Ask
+            }
+        }
+    }
+
+    /// Apply staged agent edits to `tab_idx` as one undo step, marking the tab
+    /// dirty and re-detecting when it is the active tab.
+    fn apply_staged(&mut self, tab_idx: usize, staged: &[StagedEdit]) {
+        if staged.is_empty() {
+            return;
+        }
+        let pre = snapshot_of(&self.tabs[tab_idx].content);
+        self.tabs[tab_idx].history.record_atomic(pre);
+        for edit in staged {
+            match edit {
+                StagedEdit::Replace(text) => self.replace_in(tab_idx, None, text),
+                StagedEdit::Insert(text) => self.insert_in(tab_idx, text),
+            }
+        }
+        self.tabs[tab_idx].dirty = true;
+        self.tabs[tab_idx].rev += 1;
+        if tab_idx == self.active {
+            self.recompute_detections();
+        }
     }
 
     /// Open the native save dialog off the event loop (the blocking variant would
@@ -2249,24 +2533,47 @@ impl App {
         }
     }
 
-    /// Probe the configured Remote endpoint on a worker thread. Bumps the test id
-    /// so a late reply from a previous test is dropped; a missing model (the
-    /// button is gated on it) makes this a no-op.
+    /// Probe the selected remote endpoint (OpenAI or Anthropic) on a worker
+    /// thread. Bumps the test id so a late reply from a previous test is
+    /// dropped; an unconfigured provider (the button is gated on it) makes
+    /// this a no-op.
     fn dispatch_ping(&mut self) {
-        let model = self.config.ai.remote_model.trim().to_string();
-        if model.is_empty() {
-            return;
+        enum Probe {
+            OpenAi { base: String, model: String, api_key: Option<String> },
+            Anthropic { base: String, model: String, api_key: String },
         }
+        let probe = match self.config.ai.provider {
+            AiProvider::OpenAi => {
+                let model = self.config.ai.openai_model.trim().to_string();
+                if model.is_empty() {
+                    return;
+                }
+                Probe::OpenAi {
+                    base: self.config.ai.openai_endpoint.clone(),
+                    model,
+                    api_key: some_if_set(&self.config.ai.openai_api_key),
+                }
+            }
+            AiProvider::Anthropic => Probe::Anthropic {
+                base: self.config.ai.anthropic_endpoint.clone(),
+                model: self.config.ai.anthropic_model.trim().to_string(),
+                api_key: self.config.ai.anthropic_api_key.trim().to_string(),
+            },
+            _ => return,
+        };
         let id = self.next_ping_id;
         self.next_ping_id += 1;
-        let base = self.config.ai.remote_endpoint.clone();
-        let api_key = some_if_set(&self.config.ai.remote_api_key);
         self.ping = Some(PingRun { id, state: PingState::Testing });
 
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
-            let remote = Remote::new(base, model, api_key);
-            let result = remote.ping().map_err(|e| ping_error_message(&e));
+            let result = match probe {
+                Probe::OpenAi { base, model, api_key } => Remote::new(base, model, api_key).ping(),
+                Probe::Anthropic { base, model, api_key } => {
+                    Anthropic::new(base, model, api_key).ping()
+                }
+            }
+            .map_err(|e| ping_error_message(&e));
             if let Some(tx) = tx {
                 let _ = tx.unbounded_send(Message::RemoteTested { id, result });
             }
@@ -2345,14 +2652,14 @@ impl App {
             outcome,
             ai_origin,
             extracted,
+            rev: self.tabs[self.active].rev,
         })
     }
 
     /// Store `run` as the tab's output-panel run and do the surrounding
-    /// bookkeeping: it supersedes any ask in the same slot, records the last
-    /// tool, clears the copy flash, and returns to the editor screen.
+    /// bookkeeping: it supersedes any ask in the same slot, clears the copy
+    /// flash, and returns to the editor screen.
     fn set_panel_run(&mut self, run: ToolRun) {
-        self.last_tool = Some(run.tool_id.clone());
         self.tabs[self.active].output = Some(run);
         self.tabs[self.active].ask = None;
         self.copied = None;
@@ -2411,7 +2718,6 @@ impl App {
         // Opening un-dismisses: a chord reaches the live detection even while the
         // chip was hidden, and closing the popup then reveals the chip again.
         self.chip_dismiss.reset();
-        self.last_tool = Some(tool_id.to_string());
         self.popup = Some(Popup { detection: i, selected: 0, run });
     }
 
@@ -2534,21 +2840,64 @@ impl App {
         Task::none()
     }
 
+    /// Whether the active tab's panel run can be committed into the editor right
+    /// now — a successful result still matching the buffer. Drives the header
+    /// "Replace" affordance and the ⌘⏎ delegation.
+    pub(crate) fn can_replace_output(&self) -> bool {
+        let tab = self.active_tab();
+        replace_eligible(tab.output.as_ref(), tab.rev)
+    }
+
+    /// Commit the panel run's `body` into the editor, mirroring
+    /// [`PopupAction::Replace`]'s bookkeeping: an undo snapshot, then the same
+    /// selection / whole-buffer / extracted-fragment replace semantics, then the
+    /// post-edit cleanup [`finish_popup_edit`] does. A no-op unless the run is
+    /// fresh and succeeded. Reads THIS run's fragment (never a popup's), and
+    /// closes the run afterwards so a repeat ⌘⏎ can't re-replace.
+    fn replace_with_output(&mut self) -> Task<Message> {
+        let tab = &self.tabs[self.active];
+        if !replace_eligible(tab.output.as_ref(), tab.rev) {
+            return Task::none();
+        }
+        // The gate guarantees a present run with an `Ok` outcome.
+        let (value, fragment) = match tab.output.as_ref() {
+            Some(ToolRun { outcome: Ok(out), extracted, .. }) => (out.body.clone(), extracted.clone()),
+            _ => return Task::none(),
+        };
+        let pre = snapshot_of(&self.tabs[self.active].content);
+        self.tabs[self.active].history.record_atomic(pre);
+        self.replace_in(self.active, fragment.as_deref(), &value);
+        self.tabs[self.active].output = None;
+        self.tabs[self.active].dirty = true;
+        self.copied = None;
+        self.recompute_detections();
+        Task::none()
+    }
+
     /// Replaces with `value`. When the run extracted an embedded fragment, only
     /// that fragment's first occurrence is swapped (its exact range is selected,
     /// then pasted), leaving the surrounding prose intact. Otherwise it replaces
     /// the selection, or the whole buffer when there is none.
     fn replace_with(&mut self, value: &str) {
-        use text_editor::{Action, Cursor, Edit, Position};
         let fragment = self.popup.as_ref().and_then(|p| p.run.extracted.clone());
-        let content = &mut self.tabs[self.active].content;
+        self.replace_in(self.active, fragment.as_deref(), value);
+    }
+
+    /// Replaces in `tab_idx`'s buffer. When `fragment` is given, only its first
+    /// occurrence is swapped (its exact range is selected, then pasted), leaving
+    /// the surrounding prose intact. Otherwise it replaces the selection, or the
+    /// whole buffer when there is none. The popup path passes the run's extracted
+    /// fragment; the agentic path passes `None`.
+    fn replace_in(&mut self, tab_idx: usize, fragment: Option<&str>, value: &str) {
+        use text_editor::{Action, Cursor, Edit, Position};
+        let content = &mut self.tabs[tab_idx].content;
         let paste = |content: &mut text_editor::Content| {
             content.perform(Action::Edit(Edit::Paste(Arc::new(value.to_string()))));
         };
 
         if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
             let text = content.text();
-            if let Some(start) = text.find(&fragment) {
+            if let Some(start) = text.find(fragment) {
                 let (start_line, start_col) = line_col(&text, start);
                 let (end_line, end_col) = line_col(&text, start + fragment.len());
                 // A cursor with a selection anchor selects the exact byte range;
@@ -2570,8 +2919,12 @@ impl App {
 
     /// Inserts `value` at the cursor, first collapsing any selection to its end.
     fn insert_at_cursor(&mut self, value: &str) {
+        self.insert_in(self.active, value);
+    }
+
+    fn insert_in(&mut self, tab_idx: usize, value: &str) {
         use text_editor::{Action, Edit, Motion};
-        let content = &mut self.tabs[self.active].content;
+        let content = &mut self.tabs[tab_idx].content;
         if content.selection().filter(|s| !s.is_empty()).is_some() {
             content.perform(Action::Move(Motion::Right));
         }
@@ -2885,16 +3238,55 @@ impl App {
         self.config.ai.provider
     }
 
+    /// Whether the settings screen is what the window is showing.
+    pub(crate) fn settings_open(&self) -> bool {
+        self.screen == ViewKind::Settings
+    }
+
+    /// The selected remote provider's endpoint/model/key — OpenAI or Anthropic,
+    /// whichever the provider segment shows. Settings renders one block at a
+    /// time, so these (and the `SetRemote*` messages) stay provider-contextual.
     pub(crate) fn remote_endpoint(&self) -> &str {
-        &self.config.ai.remote_endpoint
+        match self.config.ai.provider {
+            AiProvider::Anthropic => &self.config.ai.anthropic_endpoint,
+            _ => &self.config.ai.openai_endpoint,
+        }
     }
 
     pub(crate) fn remote_model(&self) -> &str {
-        &self.config.ai.remote_model
+        match self.config.ai.provider {
+            AiProvider::Anthropic => &self.config.ai.anthropic_model,
+            _ => &self.config.ai.openai_model,
+        }
     }
 
     pub(crate) fn remote_api_key(&self) -> &str {
-        &self.config.ai.remote_api_key
+        match self.config.ai.provider {
+            AiProvider::Anthropic => &self.config.ai.anthropic_api_key,
+            _ => &self.config.ai.openai_api_key,
+        }
+    }
+
+    pub(crate) fn agent_apply_mode(&self) -> ApplyMode {
+        self.config.ai.agent_apply_mode
+    }
+
+    pub(crate) fn web_backend(&self) -> WebBackend {
+        self.config.ai.web_search_backend
+    }
+
+    pub(crate) fn web_search_api_key(&self) -> &str {
+        &self.config.ai.web_search_api_key
+    }
+
+    pub(crate) fn show_agent_trace(&self) -> bool {
+        self.config.ai.show_agent_trace
+    }
+
+    /// Whether the current provider selection can drive the agentic loop — used
+    /// by Settings to explain when tool calling is unavailable.
+    pub(crate) fn agent_provider_ready(&self) -> bool {
+        self.provider_config().is_some_and(|cfg| self.agent_capable(&cfg))
     }
 
     /// Whether a specific catalogue model's files are present on disk.
@@ -3059,14 +3451,25 @@ fn download_queue(spec: &'static ModelSpec, classifier_ready: bool) -> Vec<&'sta
 
 /// Whether the selected provider is configured enough to classify — the
 /// skip-classify guard, extracted so it is unit-testable without an [`App`].
-/// Built-in needs its 0.5B classifier on disk; Remote needs a model name; Off
-/// never classifies. Kept in step with [`App::provider_config`]'s Some-ness for
-/// the classify path: a `false` here means `maybe_classify` spawns no worker.
-fn provider_classifies(provider: AiProvider, classifier_ready: bool, remote_model: &str) -> bool {
-    match provider {
+/// Built-in needs its 0.5B classifier on disk; OpenAI needs a model name;
+/// Anthropic needs a key; Off never classifies. Kept in step with
+/// [`App::provider_config`]'s Some-ness for the classify path: a `false` here
+/// means `maybe_classify` spawns no worker.
+fn provider_classifies(ai: &crate::config::AiConfig, classifier_ready: bool) -> bool {
+    match ai.provider {
         AiProvider::Off => false,
         AiProvider::Builtin => classifier_ready,
-        AiProvider::Remote => !remote_model.trim().is_empty(),
+        AiProvider::OpenAi => !ai.openai_model.trim().is_empty(),
+        AiProvider::Anthropic => !ai.anthropic_api_key.trim().is_empty(),
+    }
+}
+
+/// The panel-header label for a provider kind.
+fn provider_label(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Builtin => "Built-in",
+        ProviderKind::Remote => "OpenAI",
+        ProviderKind::Anthropic => "Anthropic",
     }
 }
 
@@ -3096,6 +3499,7 @@ fn ends_rename(message: &Message) -> bool {
             | Message::RunTool(_)
             | Message::OpenPopup(_)
             | Message::TogglePalette
+            | Message::FocusEditor
             | Message::OpenSettings
             | Message::CycleTheme
             | Message::SetTheme(_)
@@ -3209,6 +3613,9 @@ fn land_ask(slot: &mut Option<AskRun>, id: u64, result: Result<String, String>) 
                 Ok(answer) => AskState::Done(answer),
                 Err(err) => AskState::Failed(err),
             };
+            // The live narration collapses behind the answer; the header
+            // toggle reopens it.
+            ask.trace_open = false;
             true
         }
         _ => false,
@@ -3221,6 +3628,14 @@ fn land_ask(slot: &mut Option<AskRun>, id: u64, result: Result<String, String>) 
 /// the panel. Isolated here so that hand-off is unit-testable without a window.
 fn take_popup_run(popup: &mut Option<Popup>) -> Option<ToolRun> {
     popup.take().map(|p| p.run)
+}
+
+/// Whether a panel `run` can be committed into the editor by ⌘⏎ / the header
+/// "Replace" button: it must have succeeded and still match `tab_rev` — an edit
+/// since it ran bumps the tab's revision and makes its output stale. Isolated
+/// so the freshness/outcome gate is unit-testable without a window.
+fn replace_eligible(run: Option<&ToolRun>, tab_rev: u64) -> bool {
+    matches!(run, Some(r) if r.outcome.is_ok() && r.rev == tab_rev)
 }
 
 pub(crate) fn count(s: &str) -> (usize, usize) {
@@ -3310,8 +3725,10 @@ mod tests {
         assert!(!ChipDismiss::default().suppressed(1, 0));
     }
 
-    use super::{AskRun, AskState, Popup, ToolRun, ask_transition, land_ask, take_popup_run};
-    use tentakit_core::Params;
+    use super::{
+        AskRun, AskState, Popup, ToolRun, ask_transition, land_ask, replace_eligible, take_popup_run,
+    };
+    use tentakit_core::{Output, Params};
 
     #[test]
     fn typing_question_mark_enters_ask_mode_and_consumes_it() {
@@ -3359,6 +3776,7 @@ mod tests {
             outcome: Err("unused".to_string()),
             ai_origin: false,
             extracted: None,
+            rev: 0,
         }
     }
 
@@ -3391,8 +3809,53 @@ mod tests {
         assert!(matches!(&preexisting_panel, Some(r) if r.tool_id == "base64"));
     }
 
+    fn ok_run(rev: u64) -> ToolRun {
+        ToolRun {
+            tool_id: "json.format".to_string(),
+            name: "json.format".to_string(),
+            specs: Vec::new(),
+            params: Params::new(),
+            outcome: Ok(Output::mono("committed")),
+            ai_origin: false,
+            extracted: None,
+            rev,
+        }
+    }
+
+    #[test]
+    fn replace_needs_a_fresh_successful_run() {
+        // No run at all: nothing to commit.
+        assert!(!replace_eligible(None, 4));
+        // A successful run whose rev still matches the buffer is committable.
+        assert!(replace_eligible(Some(&ok_run(4)), 4));
+        // An edit since it ran bumped the tab's revision, so the output is stale.
+        assert!(!replace_eligible(Some(&ok_run(4)), 5));
+    }
+
+    #[test]
+    fn replace_rejects_a_failed_run() {
+        // fake_run carries an Err outcome (rev 0): a failed run is never
+        // committable, even at a matching revision.
+        assert!(!replace_eligible(Some(&fake_run("json.format")), 0));
+    }
+
     fn pending(id: u64) -> Option<AskRun> {
-        Some(AskRun { id, question: "q".into(), provider: "Built-in", state: AskState::Pending })
+        Some(AskRun {
+            id,
+            question: "q".into(),
+            provider: "Built-in",
+            state: AskState::Pending,
+            staged: Vec::new(),
+            trace: Vec::new(),
+            trace_open: true,
+        })
+    }
+
+    #[test]
+    fn landing_collapses_the_trace() {
+        let mut slot = pending(3);
+        assert!(land_ask(&mut slot, 3, Ok("answer".into())));
+        assert!(!slot.unwrap().trace_open, "narration must collapse behind the answer");
     }
 
     #[test]
@@ -3498,14 +3961,35 @@ mod tests {
 
     #[test]
     fn skip_classify_guard_gates_each_provider() {
+        use crate::config::AiConfig;
+        let ai = |f: fn(&mut AiConfig)| {
+            let mut ai = AiConfig::default();
+            f(&mut ai);
+            ai
+        };
         // Built-in dispatches a classify only with the 0.5B on disk — the guard
         // that keeps a classifier-less state silent rather than erroring.
-        assert!(!provider_classifies(AiProvider::Builtin, false, ""));
-        assert!(provider_classifies(AiProvider::Builtin, true, ""));
-        // Remote is gated on a model name, independent of the classifier.
-        assert!(!provider_classifies(AiProvider::Remote, false, "   "));
-        assert!(provider_classifies(AiProvider::Remote, false, "llama3.2"));
+        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::Builtin), false));
+        assert!(provider_classifies(&ai(|a| a.provider = AiProvider::Builtin), true));
+        // OpenAI is gated on a model name, independent of the classifier.
+        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::OpenAi), false));
+        assert!(provider_classifies(
+            &ai(|a| {
+                a.provider = AiProvider::OpenAi;
+                a.openai_model = "llama3.2".into();
+            }),
+            false
+        ));
+        // Anthropic is gated on a key (its model has a real default).
+        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::Anthropic), true));
+        assert!(provider_classifies(
+            &ai(|a| {
+                a.provider = AiProvider::Anthropic;
+                a.anthropic_api_key = "sk-ant".into();
+            }),
+            false
+        ));
         // Off never classifies.
-        assert!(!provider_classifies(AiProvider::Off, true, "llama3.2"));
+        assert!(!provider_classifies(&ai(|a| a.openai_model = "llama3.2".into()), true));
     }
 }

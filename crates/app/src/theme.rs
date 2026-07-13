@@ -85,50 +85,62 @@ fn alpha(color: Color, a: f32) -> Color {
     Color { a, ..color }
 }
 
+/// The "Ink" palette (Claude Design, Tentakit Branding — recommended
+/// direction): Octopus blue as the accent, with backgrounds shifted a few
+/// degrees toward deep-sea ink so the accent reads as a decision rather than a
+/// default. `octo` stays the true brand hex, reserved for the logo mark.
 pub fn tokens(mode: Mode) -> Tokens {
-    let accent = rgb(0x3b, 0x82, 0xf6);
     match mode {
-        Mode::Dark => Tokens {
-            bg0: rgb(0x0b, 0x0d, 0x10),
-            bg1: rgb(0x13, 0x15, 0x19),
-            bg2: rgb(0x1a, 0x1d, 0x22),
-            bg3: rgb(0x22, 0x26, 0x2d),
-            border: rgb(0x2a, 0x2f, 0x37),
-            border_strong: rgb(0x36, 0x3d, 0x47),
-            fg: rgb(0xe6, 0xe9, 0xee),
-            fg_muted: rgb(0x9a, 0xa2, 0xad),
-            fg_faint: rgb(0x62, 0x69, 0x73),
-            accent,
-            on_accent: Color::WHITE,
-            accent_soft: alpha(accent, 0.15),
-            success: rgb(0x3f, 0xb9, 0x50),
-            warning: rgb(0xd2, 0x99, 0x22),
-            danger: rgb(0xf8, 0x51, 0x49),
-            danger_soft: alpha(rgb(0xf8, 0x51, 0x49), 0.16),
-            octo: rgb(0x0d, 0x80, 0xd8),
-        },
+        Mode::Dark => {
+            // Octopus blue, brightened for dark-surface contrast.
+            let accent = rgb(0x1e, 0x90, 0xe3);
+            Tokens {
+                bg0: rgb(0x0b, 0x10, 0x16),
+                bg1: rgb(0x0e, 0x14, 0x1b),
+                bg2: rgb(0x16, 0x1d, 0x26),
+                bg3: rgb(0x1e, 0x27, 0x33),
+                border: rgb(0x23, 0x2b, 0x36),
+                border_strong: rgb(0x30, 0x3c, 0x4b),
+                fg: rgb(0xe8, 0xed, 0xf3),
+                fg_muted: rgb(0x9a, 0xa7, 0xb4),
+                fg_faint: rgb(0x5c, 0x68, 0x74),
+                accent,
+                on_accent: Color::WHITE,
+                accent_soft: alpha(accent, 0.15),
+                success: rgb(0x3c, 0xb3, 0x7e),
+                warning: rgb(0xe0, 0xa0, 0x30),
+                danger: rgb(0xe5, 0x48, 0x4d),
+                danger_soft: alpha(rgb(0xe5, 0x48, 0x4d), 0.16),
+                octo: rgb(0x0d, 0x80, 0xd8),
+            }
+        }
         // Light mirrors dark's figure-ground: the editor canvas is the brightest
-        // focal surface (bg0 = white) and the chrome bands step down into grey so
-        // they recede, exactly as dark's near-black editor sits below lifted bands.
-        Mode::Light => Tokens {
-            bg0: rgb(0xff, 0xff, 0xff),
-            bg1: rgb(0xed, 0xf0, 0xf4),
-            bg2: rgb(0xe3, 0xe7, 0xed),
-            bg3: rgb(0xd6, 0xdb, 0xe3),
-            border: rgb(0xdd, 0xe1, 0xe8),
-            border_strong: rgb(0xc7, 0xce, 0xd8),
-            fg: rgb(0x1a, 0x1d, 0x22),
-            fg_muted: rgb(0x56, 0x5e, 0x69),
-            fg_faint: rgb(0x8b, 0x93, 0x9f),
-            accent,
-            on_accent: Color::WHITE,
-            accent_soft: alpha(accent, 0.13),
-            success: rgb(0x1a, 0x7f, 0x37),
-            warning: rgb(0x9a, 0x67, 0x00),
-            danger: rgb(0xd1, 0x24, 0x2f),
-            danger_soft: alpha(rgb(0xd1, 0x24, 0x2f), 0.14),
-            octo: rgb(0x0d, 0x80, 0xd8),
-        },
+        // focal surface (bg0 = white) and the chrome bands step down into a
+        // cool-tinted grey so they recede, exactly as dark's ink editor sits
+        // below lifted bands. The accent is the true Octopus blue — it carries
+        // enough contrast on white without brightening.
+        Mode::Light => {
+            let accent = rgb(0x0d, 0x80, 0xd8);
+            Tokens {
+                bg0: rgb(0xff, 0xff, 0xff),
+                bg1: rgb(0xef, 0xf3, 0xf8),
+                bg2: rgb(0xe4, 0xea, 0xf2),
+                bg3: rgb(0xd5, 0xde, 0xe9),
+                border: rgb(0xdc, 0xe3, 0xec),
+                border_strong: rgb(0xc3, 0xce, 0xdb),
+                fg: rgb(0x0e, 0x17, 0x20),
+                fg_muted: rgb(0x55, 0x63, 0x6f),
+                fg_faint: rgb(0x93, 0xa0, 0xad),
+                accent,
+                on_accent: Color::WHITE,
+                accent_soft: alpha(accent, 0.13),
+                success: rgb(0x1f, 0x9d, 0x62),
+                warning: rgb(0xb7, 0x79, 0x1a),
+                danger: rgb(0xd9, 0x3a, 0x3f),
+                danger_soft: alpha(rgb(0xd9, 0x3a, 0x3f), 0.14),
+                octo: rgb(0x0d, 0x80, 0xd8),
+            }
+        }
     }
 }
 
@@ -173,16 +185,6 @@ pub fn pill(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
         text_color: Some(fg),
         background: Some(Background::Color(bg)),
         border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 99.0.into() },
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
-pub fn block(color: Color, radius: f32) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        text_color: None,
-        background: Some(Background::Color(color)),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: radius.into() },
         shadow: Shadow::default(),
         snap: true,
     }

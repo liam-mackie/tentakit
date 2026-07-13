@@ -6,9 +6,11 @@ use iced::widget::{Column, Row, Space, button, container, row, scrollable, text,
 use iced::{Element, Length};
 
 use super::{copy_button, error_banner, status_color, truncate};
-use crate::app::{App, AskRun, AskState, CopyMark, Message, ToolRun, pad};
+use crate::app::{App, AskRun, AskState, CopyMark, Message, ToolRun, pad, plural};
 use crate::icons::{self, icon};
+use crate::keys::Action;
 use crate::theme::{self, Tokens};
+use tentakit_core::ai::AgentEvent;
 use tentakit_core::{Output, ParamKind, ParamSpec, Params};
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
@@ -47,22 +49,55 @@ fn header<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message>
     }
 
     let copied = matches!(app.copied, Some((CopyMark::Output, _)));
-    let copy = copy_button(t, copied, Message::CopyOutput);
+    // Ascribed to Element<'a>: Row::push's generic Into demands exact lifetime
+    // equality, so 'static controls must be coerced before joining the borrowed
+    // `left` in one row (the row! macro used to do this LUB coercion for free).
+    let copy: Element<'a, Message> = copy_button(t, copied, Message::CopyOutput);
 
-    let open_tab = button(icon(icons::FILE_PLUS, 15.0).color(t.fg_muted))
+    let open_tab: Element<'a, Message> = button(icon(icons::FILE_PLUS, 15.0).color(t.fg_muted))
         .on_press(Message::OpenOutputAsTab)
         .padding(pad(6.0, 7.0))
-        .style(theme::icon_button(t));
+        .style(theme::icon_button(t))
+        .into();
 
-    let close = button(icon(icons::X, 14.0).color(t.fg_muted))
+    let close: Element<'a, Message> = button(icon(icons::X, 14.0).color(t.fg_muted))
         .on_press(Message::CloseOutput)
         .padding(pad(6.0, 7.0))
-        .style(theme::icon_button(t));
+        .style(theme::icon_button(t))
+        .into();
 
-    row![left, Space::new().width(Length::Fill), copy, open_tab, close]
-        .spacing(8.0)
-        .align_y(Vertical::Center)
-        .into()
+    let mut controls = Row::new().spacing(8.0).align_y(Vertical::Center);
+    controls = controls.push(left);
+    controls = controls.push(Space::new().width(Length::Fill));
+    // A fresh, successful run can be committed straight into the editor; the
+    // button is offered only then and carries the same ⌘⏎ that triggers it.
+    if app.can_replace_output() {
+        let replace: Element<'a, Message> = replace_button(t, app.hint(Action::Primary));
+        controls = controls.push(replace);
+    }
+    controls = controls.push(copy);
+    controls = controls.push(open_tab);
+    controls = controls.push(close);
+    controls.into()
+}
+
+/// The header "Replace" control: commits the run's output into the editor,
+/// carrying the ⌘⏎ hint it shares with the keyboard shortcut. Styled like the
+/// Copy control beside it.
+fn replace_button(t: Tokens, hint: String) -> Element<'static, Message> {
+    button(
+        row![
+            icon(icons::ARROW_LEFT_RIGHT, 13.0).color(t.fg_muted),
+            text("Replace").size(12.0).color(t.fg_muted),
+            text(hint).size(11.5).font(theme::mono()).color(t.accent),
+        ]
+        .spacing(6.0)
+        .align_y(Vertical::Center),
+    )
+    .on_press(Message::ReplaceWithOutput)
+    .padding(pad(6.0, 10.0))
+    .style(theme::hint_button(t))
+    .into()
 }
 
 fn param_control<'a>(t: Tokens, spec: &'a ParamSpec, params: &Params) -> Element<'a, Message> {
@@ -212,9 +247,40 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
     let mut controls = Row::new().spacing(8.0).align_y(Vertical::Center);
     controls = controls.push(label);
     controls = controls.push(Space::new().width(Length::Fill));
+    // Agent-proposed buffer edits (Propose mode): apply them, or discard.
+    if matches!(ask.state, AskState::Done(_)) && !ask.staged.is_empty() {
+        let apply = button(
+            text(format!("Apply {}", plural(ask.staged.len(), "edit")))
+                .size(12.0)
+                .font(theme::semibold())
+                .color(t.on_accent),
+        )
+        .on_press(Message::ApplyAgentEdits)
+        .padding(pad(6.0, 12.0))
+        .style(theme::primary_button(t));
+        let discard = button(text("Discard").size(12.0).color(t.fg_muted))
+            .on_press(Message::DiscardAgentEdits)
+            .padding(pad(6.0, 12.0))
+            .style(theme::secondary_button(t));
+        controls = controls.push(apply);
+        controls = controls.push(discard);
+    }
     if matches!(ask.state, AskState::Done(_)) {
         let copied = matches!(app.copied, Some((CopyMark::Output, _)));
         controls = controls.push(copy_button(t, copied, Message::CopyOutput));
+    }
+    // The trace toggle appears once the loop has narrated anything. It flips
+    // this ask's own expanded state — the persisted Settings row only decides
+    // whether a *new* ask starts out narrating.
+    if !ask.trace.is_empty() {
+        let toggle: Element<'static, Message> = button(
+            icon(icons::TERMINAL, 14.0).color(if ask.trace_open { t.accent } else { t.fg_muted }),
+        )
+        .on_press(Message::ToggleAskTrace)
+        .padding(pad(6.0, 7.0))
+        .style(theme::icon_button(t))
+        .into();
+        controls = controls.push(toggle);
     }
     controls = controls.push(
         button(icon(icons::X, 14.0).color(t.fg_muted))
@@ -230,33 +296,86 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
 }
 
 fn ask_body<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
-    match &ask.state {
-        AskState::Pending => container(
-            row![
-                icon(icons::SPARKLES, 14.0).color(t.accent),
-                text("Thinking…").size(13.0).color(t.fg_muted),
-            ]
-            .spacing(9.0)
-            .align_y(Vertical::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Vertical::Top)
+    // The loop's live narration sits above whatever the ask's state shows —
+    // the spinner while pending, the answer once done, the error on failure.
+    // It shows while the ask's own `trace_open` is up: on by default while
+    // running (per the Settings default), collapsed once the answer lands.
+    let trace: Option<Element<'a, Message>> =
+        (ask.trace_open && !ask.trace.is_empty()).then(|| trace_block(t, &ask.trace));
+
+    let tail: Element<'a, Message> = match &ask.state {
+        AskState::Pending => row![
+            icon(icons::SPARKLES, 14.0).color(t.accent),
+            text("Thinking…").size(13.0).color(t.fg_muted),
+        ]
+        .spacing(9.0)
+        .align_y(Vertical::Center)
         .into(),
-        AskState::Done(answer) => scrollable(
-            container(text(answer.clone()).size(13.0).color(t.fg))
-                .width(Length::Fill)
-                .align_y(Vertical::Top),
-        )
+        AskState::Done(answer) => text(answer.clone()).size(13.0).color(t.fg).into(),
+        AskState::Failed(err) => error_banner(t, "The ask didn't go through", err),
+    };
+
+    let mut col = Column::new().spacing(14.0).width(Length::Fill);
+    if let Some(trace) = trace {
+        col = col.push(trace);
+    }
+    col = col.push(tail);
+
+    scrollable(container(col).width(Length::Fill).align_y(Vertical::Top))
         .spacing(6.0)
         .style(theme::scroll(t))
         .width(Length::Fill)
         .height(Length::Fill)
-        .into(),
-        AskState::Failed(err) => container(error_banner(t, "The ask didn't go through", err))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Vertical::Top)
-            .into(),
+        .into()
+}
+
+/// The agent's narration as a quiet tile: thinking in faint prose, each tool
+/// call in accent with its arguments, each result in faint mono. Streaming
+/// thinking arrives as many small `Thinking` entries, so consecutive ones are
+/// coalesced into a single paragraph. Long values are truncated for the panel
+/// — the model saw the full text.
+fn trace_block<'a>(t: Tokens, trace: &'a [AgentEvent]) -> Element<'a, Message> {
+    let mut col = Column::new()
+        .spacing(8.0)
+        .width(Length::Fill)
+        .push(text("ACTIVITY").size(10.5).font(theme::semibold()).color(t.fg_faint));
+    let mut thinking = String::new();
+    let flush = |col: Column<'a, Message>, thinking: &mut String| -> Column<'a, Message> {
+        let para = std::mem::take(thinking);
+        let para = para.trim();
+        if para.is_empty() {
+            return col;
+        }
+        col.push(text(para.to_string()).size(12.0).color(t.fg_faint))
+    };
+    for event in trace {
+        match event {
+            AgentEvent::Thinking(s) => {
+                thinking.push_str(s);
+            }
+            AgentEvent::ToolCall { name, args } => {
+                col = flush(col, &mut thinking);
+                col = col
+                    .push(
+                        row![
+                            text(format!("→ {name}")).size(12.0).font(theme::semibold()).color(t.accent),
+                            text(truncate(args, 160)).size(12.0).font(theme::mono()).color(t.fg_muted),
+                        ]
+                        .spacing(8.0)
+                        .align_y(Vertical::Top),
+                    );
+            }
+            AgentEvent::ToolResult { name: _, content } => {
+                col = flush(col, &mut thinking);
+                col = col.push(
+                    text(format!("← {}", truncate(content, 240)))
+                        .size(12.0)
+                        .font(theme::mono())
+                        .color(t.fg_faint),
+                );
+            }
+        }
     }
+    col = flush(col, &mut thinking);
+    container(col).width(Length::Fill).padding(pad(10.0, 12.0)).style(theme::tile(t)).into()
 }

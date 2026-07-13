@@ -162,6 +162,10 @@ impl Default for AiConfig {
 pub struct Config {
     #[serde(default)]
     pub theme: ThemePref,
+    /// The output panel's share of the editor body, set by dragging the
+    /// divider. `None` means the default split; the app clamps on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_share: Option<f32>,
     #[serde(default)]
     pub ai: AiConfig,
     #[serde(default, skip_serializing_if = "KeysConfig::is_empty")]

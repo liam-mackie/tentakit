@@ -25,10 +25,11 @@ const EDITOR_LINE: f32 = 1.5;
 const EDITOR_PAD_V: f32 = 14.0;
 const EDITOR_PAD_H: f32 = 16.0;
 
-// Rough heights of the surrounding bands, used only to decide whether the
-// overlay must flip above the caret or clamp — the anchor itself is exact.
-const TABBAR_H: f32 = 44.0;
-const STATUSBAR_H: f32 = 34.0;
+// Rough heights of the surrounding bands, used to decide whether the overlay
+// must flip above the caret or clamp (the anchor itself is exact) and shared
+// with the divider drag's cursor-to-share math.
+pub(crate) const TABBAR_H: f32 = 44.0;
+pub(crate) const STATUSBAR_H: f32 = 34.0;
 
 // Overlay footprints for the flip/clamp arithmetic. The popup width is fixed;
 // the chip's is estimated (it varies with its label).
@@ -155,23 +156,42 @@ pub fn editor_area(app: &App, t: Tokens) -> Element<'_, Message> {
     stack![body, watermark(app, t), overlay].width(Length::Fill).height(Length::Fill).into()
 }
 
-/// The faint tentacle mark centred behind an empty tab's placeholder — the
-/// paste box's one brand moment, gone the instant there is content. It draws
-/// over the editor canvas but captures no events, so clicks still land in the
-/// editor beneath it.
+/// The empty tab's brand moment, centred in the paste box: the faint tentacle
+/// mark over a line of copy. Typing dissolves it (the fade the app times);
+/// a paste drops it instantly; an emptied buffer brings it straight back. It
+/// draws over the editor canvas but captures no events, so clicks still land
+/// in the editor beneath it.
 fn watermark(app: &App, t: Tokens) -> Element<'_, Message> {
-    if !app.active_tab().content.text().trim().is_empty() {
+    let Some(opacity) = app.empty_state_opacity() else {
         return Space::new().into();
-    }
-    // The svg tint ignores the alpha channel, so faintness is baked in as an
-    // opaque blend toward the canvas — the same trick the chip uses via `mix`.
-    let tint = t.mix(t.bg0, t.fg_faint, 0.16);
-    container(super::brand_svg(super::brand_emptystate(), 240.0, tint))
+    };
+    // The svg tint ignores the alpha channel, so faintness (and the fade) is
+    // baked in as an opaque blend toward the canvas — the same trick the chip
+    // uses via `mix`. The copy fades on the same clock.
+    let mark_tint = t.mix(t.bg0, t.fg_faint, 0.16 * opacity);
+    let copy_tint = t.mix(t.bg0, t.fg_faint, opacity);
+    // The copy sits centred over the watermark (per the design mock), so the
+    // two read as one moment rather than a logo with a caption.
+    stack![
+        container(super::brand_svg(super::brand_emptystate(), 230.0, mark_tint))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+        container(
+            text("Paste anything — I'll take it from here.")
+                .size(14.0)
+                .font(theme::mono())
+                .color(copy_tint)
+        )
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        .center_y(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 /// The editor filling the body. While the popup is open the editor is made inert
@@ -181,9 +201,11 @@ pub fn editor(app: &App, t: Tokens) -> Element<'_, Message> {
     let tab = app.active_tab();
     let popup_open = app.popup.is_some();
     let keymap = app.keymap();
+    // No inline placeholder — the centred empty-state (see `watermark`)
+    // carries the empty tab's copy instead.
     let base = text_editor(&tab.content)
         .id(EDITOR_ID)
-        .placeholder("Paste or type…")
+        .marks(editor_marks(app, t))
         .on_action(Message::TabEdited)
         .key_binding(move |kp| editor_key_binding(kp, popup_open, keymap))
         .line_numbers(true)
@@ -198,6 +220,28 @@ pub fn editor(app: &App, t: Tokens) -> Element<'_, Message> {
         None => base.into(),
         Some(token) => base.highlight(token, highlight_theme(app.mode)).into(),
     }
+}
+
+/// The active regex run's highlights as editor washes: whole-match tints
+/// first (alternating so adjacent matches read as separate), then the group
+/// palette layered over them — the same colours the panel's match list uses.
+/// Empty unless the run's marks map onto this buffer (see
+/// [`App::editor_marked_text`]).
+fn editor_marks(app: &App, t: Tokens) -> Vec<(std::ops::Range<usize>, iced::Color)> {
+    let Some(marked) = app.editor_marked_text() else {
+        return Vec::new();
+    };
+    let mut washes = Vec::with_capacity(marked.marks.len());
+    for m in marked.marks.iter().filter(|m| m.group.is_none()) {
+        washes.push((m.range.clone(), t.match_tints[m.match_index % t.match_tints.len()]));
+    }
+    for m in &marked.marks {
+        if let Some(g) = &m.group {
+            washes
+                .push((m.range.clone(), t.group_palette[(g.number - 1) % t.group_palette.len()]));
+        }
+    }
+    washes
 }
 
 /// The floating layer over the editor: the action popup when open, else the
@@ -247,7 +291,7 @@ fn editor_area_size(app: &App) -> Size {
     let mut height = (win.height - TABBAR_H - STATUSBAR_H - 4.0).max(0.0);
     let has_panel = app.active_tab().output.is_some() || app.active_tab().ask.is_some();
     if app.popup.is_none() && has_panel {
-        height *= 3.0 / 5.0;
+        height *= 1.0 - app.panel_share;
     }
     Size::new(width, height)
 }

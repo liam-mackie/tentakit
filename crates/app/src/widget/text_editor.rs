@@ -122,6 +122,9 @@ where
     wrapping: Wrapping,
     // tentakit: line-number gutter, off by default.
     line_numbers: bool,
+    // tentakit: highlight washes drawn behind the glyphs — byte ranges into
+    // the content's joined text, painted in order (see `marks`).
+    marks: Vec<(ops::Range<usize>, Color)>,
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
@@ -152,6 +155,7 @@ where
             padding: Padding::new(5.0),
             wrapping: Wrapping::default(),
             line_numbers: false,
+            marks: Vec::new(),
             class: <Theme as Catalog>::default(),
             key_binding: None,
             on_edit: None,
@@ -263,6 +267,15 @@ where
         self
     }
 
+    /// tentakit: Paints translucent washes behind byte ranges of the text —
+    /// the in-editor view of regex matches. Ranges index the content's joined
+    /// text and must sit on char boundaries; they paint in the order given,
+    /// so put whole-match washes before the group tints that layer over them.
+    pub fn marks(mut self, marks: Vec<(ops::Range<usize>, Color)>) -> Self {
+        self.marks = marks;
+        self
+    }
+
     /// Highlights the [`TextEditor`] using the given syntax and theme.
     // tentakit: dropped `#[cfg(feature = "highlighter")]` — this crate always
     // pulls iced's highlighter in, and the gate keys off *our* features (which
@@ -302,6 +315,7 @@ where
             padding: self.padding,
             wrapping: self.wrapping,
             line_numbers: self.line_numbers,
+            marks: self.marks,
             class: self.class,
             key_binding: self.key_binding,
             on_edit: self.on_edit,
@@ -1107,6 +1121,65 @@ where
                     },
                     current_line,
                 );
+            }
+        }
+
+        // tentakit: highlight washes behind the glyphs (regex matches and
+        // their groups). Byte ranges resolve against the visible layout runs,
+        // so wrapping and scrolling come for free; within a run the caller's
+        // order holds, so whole-match washes paint under the group tints
+        // that follow them.
+        if !self.marks.is_empty() {
+            // Byte offset of each buffer line's start within the joined text.
+            let mut line_starts = Vec::new();
+            let mut acc = 0;
+            for line in &internal.editor.buffer().lines {
+                line_starts.push(acc);
+                acc += line.text().len() + line.ending().as_str().len();
+            }
+
+            for run in internal.editor.buffer().layout_runs() {
+                let Some(&line_start) = line_starts.get(run.line_i) else {
+                    continue;
+                };
+                for (range, color) in &self.marks {
+                    // The mark clipped to this line, in line-local offsets.
+                    let start = range.start.saturating_sub(line_start);
+                    let end = range.end.saturating_sub(line_start);
+                    if end == 0 {
+                        continue;
+                    }
+                    let mut x_min = f32::MAX;
+                    let mut x_max = f32::MIN;
+                    for glyph in run.glyphs.iter() {
+                        if glyph.end > start && glyph.start < end {
+                            x_min = x_min.min(glyph.x);
+                            x_max = x_max.max(glyph.x + glyph.w);
+                        }
+                    }
+                    if x_min >= x_max {
+                        continue;
+                    }
+                    let wash = Rectangle {
+                        x: text_bounds.x + x_min,
+                        y: text_bounds.y + run.line_top,
+                        width: x_max - x_min,
+                        height: line_height,
+                    };
+                    if let Some(wash) = text_bounds.intersection(&wash) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: wash,
+                                border: Border {
+                                    radius: 2.0.into(),
+                                    ..Border::default()
+                                },
+                                ..renderer::Quad::default()
+                            },
+                            *color,
+                        );
+                    }
+                }
             }
         }
 

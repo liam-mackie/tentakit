@@ -11,6 +11,6 @@ pub mod tools;
 pub use registry::Registry;
 pub use detect::Detection;
 pub use tool::{
-    Category, Input, Output, ParamKind, ParamSpec, Params, Render, Row, RowStatus, Section,
-    Tool, ToolError,
+    Category, GroupRef, Input, Mark, MarkedText, Output, ParamKind, ParamSpec, Params, Render,
+    Row, RowStatus, Section, Tool, ToolError,
 };

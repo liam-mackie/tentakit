@@ -60,6 +60,11 @@ pub struct Tokens {
     pub danger: Color,
     pub danger_soft: Color,
     pub octo: Color,
+    /// Alternating whole-match highlight washes for marked text, so adjacent
+    /// regex matches read as separate runs (regex101's two blues).
+    pub match_tints: [Color; 2],
+    /// Capture-group highlight washes, cycled by group number.
+    pub group_palette: [Color; 4],
 }
 
 impl Tokens {
@@ -112,6 +117,13 @@ pub fn tokens(mode: Mode) -> Tokens {
                 danger: rgb(0xe5, 0x48, 0x4d),
                 danger_soft: alpha(rgb(0xe5, 0x48, 0x4d), 0.16),
                 octo: rgb(0x0d, 0x80, 0xd8),
+                match_tints: [alpha(accent, 0.20), alpha(accent, 0.38)],
+                group_palette: [
+                    alpha(rgb(0x3c, 0xb3, 0x7e), 0.38),
+                    alpha(rgb(0xe0, 0xa0, 0x30), 0.36),
+                    alpha(rgb(0xa8, 0x7c, 0xf0), 0.38),
+                    alpha(rgb(0x2e, 0xc4, 0xb6), 0.36),
+                ],
             }
         }
         // Light mirrors dark's figure-ground: the editor canvas is the brightest
@@ -139,6 +151,13 @@ pub fn tokens(mode: Mode) -> Tokens {
                 danger: rgb(0xd9, 0x3a, 0x3f),
                 danger_soft: alpha(rgb(0xd9, 0x3a, 0x3f), 0.14),
                 octo: rgb(0x0d, 0x80, 0xd8),
+                match_tints: [alpha(accent, 0.15), alpha(accent, 0.30)],
+                group_palette: [
+                    alpha(rgb(0x1f, 0x9d, 0x62), 0.30),
+                    alpha(rgb(0xb7, 0x79, 0x1a), 0.28),
+                    alpha(rgb(0x7c, 0x4f, 0xd8), 0.26),
+                    alpha(rgb(0x0e, 0x94, 0x88), 0.28),
+                ],
             }
         }
     }
@@ -204,6 +223,18 @@ pub fn divider(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: None,
         background: Some(Background::Color(t.border)),
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// The panel divider mid-drag: the hairline takes the accent so the grab
+/// reads as live while the split follows the cursor.
+pub fn divider_active(t: Tokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: None,
+        background: Some(Background::Color(t.accent)),
         border: Border::default(),
         shadow: Shadow::default(),
         snap: true,

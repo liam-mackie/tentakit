@@ -2,7 +2,9 @@
 //! structured rows, raw output, or a soft error banner.
 
 use iced::alignment::Vertical;
-use iced::widget::{Column, Row, Space, button, container, row, scrollable, text, text_input};
+use iced::widget::{
+    Column, Row, Space, button, container, row, scrollable, text, text_input, tooltip,
+};
 use iced::{Element, Length};
 
 use super::{copy_button, error_banner, status_color, truncate};
@@ -11,7 +13,7 @@ use crate::icons::{self, icon};
 use crate::keys::Action;
 use crate::theme::{self, Tokens};
 use tentakit_core::ai::AgentEvent;
-use tentakit_core::{Output, ParamKind, ParamSpec, Params};
+use tentakit_core::{MarkedText, Output, ParamKind, ParamSpec, Params};
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     // An ask shares the panel slot with tool runs; when present it is what shows.
@@ -44,7 +46,12 @@ fn header<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message>
     let mut left = Row::new().spacing(12.0).align_y(Vertical::Center);
     left = left.push(text("OUTPUT").size(10.5).font(theme::semibold()).color(t.fg_faint));
     left = left.push(text(run.name.clone()).size(13.5).font(theme::semibold()).color(t.fg));
+    // Expression params get a full-width row in the body instead of a header
+    // slot; params gated on another param's value sit out until it holds.
     for spec in &run.specs {
+        if matches!(spec.kind, ParamKind::Expression) || !spec.visible(&run.params) {
+            continue;
+        }
         left = left.push(param_control(t, spec, &run.params));
     }
 
@@ -107,26 +114,28 @@ fn param_control<'a>(t: Tokens, spec: &'a ParamSpec, params: &Params) -> Element
             let mut seg = Row::new().spacing(2.0);
             for opt in options {
                 let active = current == *opt;
-                seg = seg.push(
-                    button(
-                        text(*opt)
-                            .size(11.5)
-                            .color(if active { t.on_accent } else { t.fg_muted }),
-                    )
-                    .on_press(Message::SetParam(spec.key.to_string(), opt.to_string()))
-                    .padding(pad(4.0, 9.0))
-                    .style(theme::segment_button(t, active)),
-                );
+                let segment: Element<'a, Message> = button(
+                    text(*opt)
+                        .size(11.5)
+                        .color(if active { t.on_accent } else { t.fg_muted }),
+                )
+                .on_press(Message::SetParam(spec.key.to_string(), opt.to_string()))
+                .padding(pad(4.0, 9.0))
+                .style(theme::segment_button(t, active))
+                .into();
+                seg = seg.push(with_hint(t, segment, spec.option_hint(opt)));
             }
             container(seg).padding(2.0).style(theme::tile(t)).into()
         }
         ParamKind::Bool => {
             let on = params.get_bool(spec.key);
-            button(text(spec.label).size(11.5).color(if on { t.on_accent } else { t.fg_muted }))
-                .on_press(Message::SetParam(spec.key.to_string(), (!on).to_string()))
-                .padding(pad(5.0, 10.0))
-                .style(theme::toggle_chip(t, on))
-                .into()
+            let chip: Element<'a, Message> =
+                button(text(spec.label).size(11.5).color(if on { t.on_accent } else { t.fg_muted }))
+                    .on_press(Message::SetParam(spec.key.to_string(), (!on).to_string()))
+                    .padding(pad(5.0, 10.0))
+                    .style(theme::toggle_chip(t, on))
+                    .into();
+            with_hint(t, chip, spec.hint)
         }
         ParamKind::Text => {
             let key = spec.key.to_string();
@@ -138,10 +147,43 @@ fn param_control<'a>(t: Tokens, spec: &'a ParamSpec, params: &Params) -> Element
                 .style(theme::param_input(t))
                 .into()
         }
+        // Never reaches the header — the caller filters expressions into
+        // their own body rows (see `expression_body`).
+        ParamKind::Expression => Space::new().into(),
     }
 }
 
+/// Wraps a param control in a hover tooltip when its spec carries hint text —
+/// how a bare "pcre" segment or an "m" chip explains itself.
+fn with_hint<'a>(
+    t: Tokens,
+    control: Element<'a, Message>,
+    hint: Option<&'static str>,
+) -> Element<'a, Message> {
+    let Some(hint) = hint else { return control };
+    tooltip(
+        control,
+        container(text(hint).size(11.5).color(t.fg_muted))
+            .padding(pad(5.0, 9.0))
+            .max_width(320.0)
+            .style(theme::tile(t)),
+        tooltip::Position::Bottom,
+    )
+    .gap(6.0)
+    .into()
+}
+
 fn body<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message> {
+    // A tool with expression params (regex) keeps them pinned in the body —
+    // including through an error, which is exactly when they need editing.
+    let exprs: Vec<&ParamSpec> = run
+        .specs
+        .iter()
+        .filter(|s| matches!(s.kind, ParamKind::Expression) && s.visible(&run.params))
+        .collect();
+    if !exprs.is_empty() {
+        return expression_body(app, t, run, exprs);
+    }
     match &run.outcome {
         // The banner hugs its content at the top rather than flooding the panel.
         Err(err) => container(error_banner(t, "Couldn't run this tool", err))
@@ -163,6 +205,166 @@ fn body<'a>(app: &'a App, t: Tokens, run: &'a ToolRun) -> Element<'a, Message> {
                 .into()
         }
     }
+}
+
+/// The expression-tool body (regex): full-width mono inputs pinned at the top,
+/// then a scrollable stack of the marked-up test text, the substitution result
+/// (in replace mode), and the per-match sections. On an invalid expression the
+/// inputs stay put and the engine's error shows beneath them.
+fn expression_body<'a>(
+    app: &'a App,
+    t: Tokens,
+    run: &'a ToolRun,
+    exprs: Vec<&'a ParamSpec>,
+) -> Element<'a, Message> {
+    let mut col = Column::new().spacing(8.0).width(Length::Fill);
+    for (i, spec) in exprs.iter().enumerate() {
+        // The first expression is the tool's program (the pattern); its row
+        // carries the at-a-glance verdict.
+        let status = (i == 0).then(|| expression_status(t, run)).flatten();
+        col = col.push(expression_row(t, spec, &run.params, status));
+    }
+
+    let mut inner = Column::new().spacing(14.0).width(Length::Fill);
+    match &run.outcome {
+        Err(err) => {
+            // A blank pattern isn't a fault — the input's placeholder already
+            // says what to do. A typed-but-broken one shows the engine's full
+            // error: regex errors point at the offending spot, so keep shape.
+            let primary = exprs.first().map(|s| s.key).unwrap_or_default();
+            if !run.params.get_or(primary, "").is_empty() {
+                inner = inner.push(
+                    container(text(err.clone()).size(12.0).font(theme::mono()).color(t.danger))
+                        .width(Length::Fill)
+                        .padding(pad(10.0, 12.0))
+                        .style(theme::danger_banner(t)),
+                );
+            }
+        }
+        Ok(out) => {
+            // The editor shows the matches in place when it can (a current,
+            // full-buffer run); the panel's own text view is the fallback for
+            // runs the editor can't mirror — e.g. one scoped to a selection.
+            if app.editor_marked_text().is_none()
+                && let Some(marks) = out.marks.as_ref().filter(|m| !m.text.is_empty())
+            {
+                inner = inner.push(labelled(t, "TEST TEXT", marked_text(t, marks)));
+            }
+            if run.params.get("mode") == Some("replace") {
+                // The substituted text with each injected span tinted by its
+                // match, so what landed where stays visible.
+                let result = match out.result.as_ref().filter(|r| !r.text.is_empty()) {
+                    Some(res) => labelled(t, "RESULT", marked_text(t, res)),
+                    None => labelled(t, "RESULT", raw(t, out)),
+                };
+                inner = inner.push(result);
+            }
+            inner = inner.push(sections(app, t, out));
+        }
+    }
+    col = col.push(
+        scrollable(container(inner).width(Length::Fill).align_y(Vertical::Top))
+            .spacing(6.0)
+            .style(theme::scroll(t))
+            .width(Length::Fill)
+            .height(Length::Fill),
+    );
+    col.into()
+}
+
+fn expression_row<'a>(
+    t: Tokens,
+    spec: &'a ParamSpec,
+    params: &'a Params,
+    status: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let key = spec.key.to_string();
+    let input = text_input(spec.label, params.get_or(spec.key, &spec.default))
+        .on_input(move |v| Message::SetParam(key.clone(), v))
+        .font(theme::mono())
+        .size(13.0)
+        .padding(pad(7.0, 10.0))
+        .width(Length::Fill)
+        .style(theme::param_input(t));
+    let mut row = Row::new().spacing(10.0).align_y(Vertical::Center);
+    row = row.push(input);
+    if let Some(status) = status {
+        row = row.push(status);
+    }
+    row.into()
+}
+
+/// The pattern row's right-edge verdict: a live match count, or "invalid"
+/// while the expression doesn't parse. Quiet while the pattern is blank.
+fn expression_status<'a>(t: Tokens, run: &'a ToolRun) -> Option<Element<'a, Message>> {
+    match &run.outcome {
+        Ok(out) => {
+            let n = out.marks.as_ref().map_or(0, |m| m.match_count);
+            let label = if n == 1 { "1 match".to_string() } else { format!("{n} matches") };
+            let color = if n > 0 { t.success } else { t.fg_muted };
+            Some(text(label).size(11.5).color(color).into())
+        }
+        Err(_) => Some(text("invalid").size(11.5).color(t.danger).into()),
+    }
+}
+
+/// A faint uppercase label over a block, echoing the section-title treatment.
+fn labelled<'a>(t: Tokens, label: &'static str, content: Element<'a, Message>) -> Element<'a, Message> {
+    Column::new()
+        .spacing(6.0)
+        .width(Length::Fill)
+        .push(text(label).size(10.5).font(theme::semibold()).color(t.fg_faint))
+        .push(content)
+        .into()
+}
+
+/// The test text re-rendered with highlight washes: mark boundaries slice it
+/// into runs, each tinted by its innermost covering mark. Group marks beat the
+/// whole-match wash they sit inside (the innermost is the one opening last);
+/// whole-match tints alternate so adjacent matches stay distinguishable.
+fn marked_text<'a>(t: Tokens, marked: &'a MarkedText) -> Element<'a, Message> {
+    let src = marked.text.as_str();
+    let mut cuts: Vec<usize> = vec![0, src.len()];
+    for m in &marked.marks {
+        cuts.push(m.range.start);
+        cuts.push(m.range.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut spans: Vec<iced::widget::text::Span<'a, (), iced::Font>> = Vec::new();
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let mut group: Option<(usize, iced::Color)> = None;
+        let mut whole: Option<iced::Color> = None;
+        for m in marked.marks.iter().filter(|m| m.range.start <= a && b <= m.range.end) {
+            match &m.group {
+                Some(g) => {
+                    let color = t.group_palette[(g.number - 1) % t.group_palette.len()];
+                    if group.is_none_or(|(start, _)| m.range.start >= start) {
+                        group = Some((m.range.start, color));
+                    }
+                }
+                None => whole = Some(t.match_tints[m.match_index % t.match_tints.len()]),
+            }
+        }
+        let mut span = iced::widget::span(&src[a..b]).color(t.fg);
+        if let Some(bg) = group.map(|(_, c)| c).or(whole) {
+            span = span.background(bg).border(iced::border::rounded(2.0));
+        }
+        spans.push(span);
+    }
+
+    container(
+        iced::widget::rich_text(spans)
+            .font(theme::mono())
+            .size(12.5)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(pad(12.0, 14.0))
+    .style(theme::tile(t))
+    .into()
 }
 
 fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message> {
@@ -304,9 +506,15 @@ fn ask_body<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
         (ask.trace_open && !ask.trace.is_empty()).then(|| trace_block(t, &ask.trace));
 
     let tail: Element<'a, Message> = match &ask.state {
+        // Otto's ink cloud: the three layers live in the SVG; the tint pulses
+        // slowly on the app's animation tick (opacity-only, cheap).
         AskState::Pending => row![
-            icon(icons::SPARKLES, 14.0).color(t.accent),
-            text("Thinking…").size(13.0).color(t.fg_muted),
+            super::brand_svg(
+                super::brand_ink(),
+                26.0,
+                t.mix(t.bg1, t.accent, 0.45 + 0.5 * super::pulse()),
+            ),
+            text("Otto is thinking…").size(13.0).color(t.fg_muted),
         ]
         .spacing(9.0)
         .align_y(Vertical::Center)

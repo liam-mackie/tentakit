@@ -44,6 +44,28 @@ fn brand_emptystate() -> svg::Handle {
         .clone()
 }
 
+/// The three-layer ink cloud — Otto's stand-in for a spinner. The layer
+/// opacities live in the SVG; callers animate the tint.
+fn brand_ink() -> svg::Handle {
+    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
+    HANDLE
+        .get_or_init(|| {
+            svg::Handle::from_memory(
+                include_bytes!("../../../../assets/brand/tentakit-ink.svg").as_slice(),
+            )
+        })
+        .clone()
+}
+
+/// A slow 0..1 pulse (~2.4s cycle) for opacity-only animation, driven by the
+/// app's animation tick — cheap, and only running while something is on screen
+/// to animate.
+fn pulse() -> f32 {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+    0.5 + 0.5 * (elapsed * 2.6).sin()
+}
+
 /// A brand SVG at `size`, tinted `color` (the assets are `currentColor`).
 fn brand_svg(handle: svg::Handle, size: f32, color: Color) -> Element<'static, Message> {
     svg(handle)

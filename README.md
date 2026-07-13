@@ -11,11 +11,11 @@ and the UI run exactly the same code.
 
 ## Features
 
-- **9 tools** across five categories:
+- **10 tools** across five categories:
   - Encode / Decode — `base64`, `jwt.decode`, `url`
   - Format / Validate — `json.format`
   - Generate — `hash`, `uuid.generate`
-  - Text / Data — `case.convert`, `time.convert`
+  - Text / Data — `case.convert`, `regex`, `time.convert`
   - System — `shell.run`
 - **Auto-detection** — pasted text is sniffed by local heuristics (no network),
   and the likely actions surface as suggestion chips above the editor.
@@ -93,6 +93,8 @@ tentakit run hash "hello" -p algorithm=sha256
 tentakit run uuid.generate -p version=v7 -p count=3
 pbpaste | tentakit run url            # -p mode=encode|decode (default decode)
 tentakit run shell.run 'echo "hi $(date +%Y)"'   # runs under $SHELL from home
+tentakit run regex 'deploy 2024-01-15' -p 'pattern=(\d{4})-(\d{2})-(\d{2})'
+tentakit run regex 'a 1 b 2' -p 'pattern=(\d)' -p mode=replace -p 'replacement=[$1]'
 
 # Ask the configured AI provider about piped text (optional, opt-in — see AI below)
 echo "$SOME_TEXT" | tentakit ask "what is this and how do I decode it"
@@ -108,6 +110,7 @@ Parameters are passed as `-p key=value` (repeatable). Tool parameters:
 | `hash` | `algorithm=sha256\|sha512\|sha1\|md5` (default `sha256`) |
 | `uuid.generate` | `version=v4\|v7` (default `v4`), `count=N` (1–1000, default 1) |
 | `case.convert` | `to=camel\|pascal\|snake\|kebab\|constant\|title\|upper\|lower` (default `snake`) |
+| `regex` | `pattern=…` (required), `flavor=rust\|pcre\|ecma` (default `rust`), `i`/`m`/`s` `=true\|false`, `mode=match\|replace` (default `match`), `replacement=…` (`$1`, `${name}`, `$$`) |
 | `time.convert` | `unit=auto\|s\|ms` (default `auto`) |
 | `shell.run` | `timeout=N` seconds (default `10`, max `120`) |
 | `jwt.decode` | none |

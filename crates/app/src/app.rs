@@ -17,14 +17,14 @@ use iced::widget::operation;
 use iced::widget::{Space, column, container, mouse_area, stack};
 use iced::{
     Background, Border, Color, Element, Length, Padding, Point, Shadow, Size, Subscription, Task,
-    Theme, window,
+    Theme, mouse, window,
 };
 use tentakit_core::ai::{
     AgentEvent, Anthropic, AskMode, Builtin, ModelSpec, PingError, PingReport, ProviderConfig,
     ProviderKind, Remote, Suggestion, ToolCall, build_ask, catalog, download, now as ai_now,
 };
 use tentakit_core::detect::{detect, extract_for_tool};
-use tentakit_core::{Detection, Input, Output, ParamSpec, Params, Registry, RowStatus};
+use tentakit_core::{Detection, Input, MarkedText, Output, ParamSpec, Params, Registry, RowStatus};
 use tray_icon::TrayIcon;
 
 use crate::agent::{self, StagedEdit};
@@ -44,6 +44,13 @@ pub(crate) const CORNER: f32 = if TRANSPARENT { 16.0 } else { 0.0 };
 
 /// How long typing must settle before we re-run detection.
 const DETECT_DEBOUNCE: Duration = Duration::from_millis(250);
+/// The output panel's default share of the editor body, and how far the
+/// divider drag can push it either way.
+const PANEL_SHARE_DEFAULT: f32 = 0.4;
+const PANEL_SHARE_MIN: f32 = 0.15;
+const PANEL_SHARE_MAX: f32 = 0.85;
+/// How long the empty-state brand moment takes to dissolve behind typing.
+const EMPTY_FADE: Duration = Duration::from_millis(220);
 /// How long the "Copied" confirmation stays up.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 /// How long a transient status-bar flash (save confirmation / error) stays up.
@@ -152,6 +159,25 @@ fn worker_stream() -> impl iced::futures::Stream<Item = Message> {
 /// window events. Every press is forwarded raw as [`Message::KeyChord`]; the
 /// keymap resolution, the fixed structural keys, and the settings recorder all
 /// live in [`App::on_key`], which needs `&mut self`.
+/// The divider-drag event feed, subscribed only while a drag is live: cursor
+/// moves resize the split (captured-or-not — the pointer crosses the editor
+/// and panel constantly mid-drag), and any left release ends it.
+fn divider_drag_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+            Some(Message::PanelDividerDragged(position.y))
+        }
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Some(Message::PanelDividerReleased)
+        }
+        _ => None,
+    }
+}
+
 fn handle_event(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Message> {
     match event {
         iced::Event::Window(window::Event::Focused) => Some(Message::FocusChanged(id, true)),
@@ -622,6 +648,17 @@ pub(crate) struct App {
     pub(crate) detections_from_ai: bool,
     detect_pending: bool,
     last_edit: Instant,
+    /// The empty-state fade-out: `(tab id, when typing started)` while the
+    /// brand moment is dissolving behind freshly typed text. `None` when the
+    /// empty state is fully shown (empty tab) or fully gone.
+    empty_fade: Option<(u64, Instant)>,
+
+    /// The output panel's share of the editor body (0.15–0.85), dragged via
+    /// the divider and persisted on release.
+    pub(crate) panel_share: f32,
+    /// Whether the divider is mid-drag — cursor moves resize the split until
+    /// the button releases.
+    panel_drag: bool,
 
     /// Where the built-in model lives (`data_dir/models`) and whether both files
     /// are present. `model_ready` is cached and refreshed on download/remove.
@@ -748,6 +785,12 @@ pub(crate) enum Message {
     PaletteAsk,
 
     DragWindow,
+    /// The panel divider drag: press arms it, window-space cursor Ys resize
+    /// the split, release persists it. Double-click restores the default.
+    PanelDividerPressed,
+    PanelDividerDragged(f32),
+    PanelDividerReleased,
+    PanelDividerReset,
 
     OpenSettings,
     CycleTheme,
@@ -857,6 +900,16 @@ impl App {
         };
         let input = std::env::var("TENTAKIT_INPUT").ok().unwrap_or_default();
         let boot_run = std::env::var("TENTAKIT_RUN").ok();
+        // TENTAKIT_PARAMS: newline-separated key=value presets for the boot
+        // TENTAKIT_RUN (a regex pattern, a hash algo), so a capture can land
+        // on a real result instead of the tool's defaults.
+        let boot_params: Vec<(String, String)> = std::env::var("TENTAKIT_PARAMS")
+            .map(|raw| {
+                raw.lines()
+                    .filter_map(|l| l.split_once('=').map(|(k, v)| (k.into(), v.into())))
+                    .collect()
+            })
+            .unwrap_or_default();
         // TENTAKIT_QUERY prefills the palette query (a leading `?` lands straight
         // in ask mode, consuming the `?`); it also implies opening the palette so
         // the prefill shows. Runs through the same entry logic as live typing.
@@ -962,6 +1015,10 @@ impl App {
         let (id, open) = window::open(settings);
 
         let keymap = Keymap::resolve(&config.keys);
+        let panel_share = config
+            .panel_share
+            .map(|s| s.clamp(PANEL_SHARE_MIN, PANEL_SHARE_MAX))
+            .unwrap_or(PANEL_SHARE_DEFAULT);
 
         let mut app = Self {
             mode,
@@ -980,6 +1037,9 @@ impl App {
             detections_from_ai: false,
             detect_pending: false,
             last_edit: Instant::now(),
+            empty_fade: None,
+            panel_share,
+            panel_drag: false,
             ai_models_dir,
             model_ready,
             download: None,
@@ -1022,7 +1082,16 @@ impl App {
 
         app.recompute_detections();
         if let Some(tool_id) = boot_run.filter(|_| !input.is_empty()) {
-            app.run_tool(&tool_id, &[]);
+            if boot_params.is_empty() {
+                app.run_tool(&tool_id, &[]);
+            } else {
+                let specs = app.registry.get(&tool_id).map(|t| t.params()).unwrap_or_default();
+                let mut params = Params::new();
+                for (k, v) in boot_params {
+                    params.set(k, v);
+                }
+                app.run_with_params_ai(&tool_id, params.with_defaults(&specs), false);
+            }
         }
         // TENTAKIT_REPLACE commits that run's output straight back into the
         // editor (the returned task is `Task::none()`, so nothing to schedule).
@@ -1098,6 +1167,12 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs =
             vec![iced::event::listen_with(handle_event), Subscription::run(worker_stream)];
+        // While the divider is mid-drag, follow the cursor anywhere in the
+        // window — the grab handle is 7px tall, so the pointer leaves it on
+        // the first movement and the widget alone would drop the drag.
+        if self.panel_drag {
+            subs.push(iced::event::listen_with(divider_drag_event));
+        }
         if self.hotkeys_enabled {
             subs.push(Subscription::run(bridge_stream));
         }
@@ -1107,6 +1182,12 @@ impl App {
             || self.needs_flush()
         {
             subs.push(iced::time::every(Duration::from_millis(120)).map(|_| Message::Tick));
+        }
+        // Animation clock — only while something on screen is actually moving
+        // (the empty-state fade, or Otto's ink cloud on a pending ask), so an
+        // idle window stays purely event-driven.
+        if self.animating() {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Tick));
         }
         if self.shot_path.is_some() && !self.shot_fired {
             subs.push(iced::time::every(Duration::from_millis(120)).map(|_| Message::ShotTick));
@@ -1154,10 +1235,26 @@ impl App {
                     let tab = &mut self.tabs[self.active];
                     tab.history.record_edit(kind, now, || snapshot_of(&tab.content));
                 }
+                let was_empty = self.tabs[self.active].content.text().trim().is_empty();
                 self.tabs[self.active].content.perform(action);
                 if edited {
                     self.tabs[self.active].dirty = true;
                     self.tabs[self.active].rev += 1;
+                }
+                // The empty-state brand moment: typing the first character
+                // fades it out; a paste (content arriving whole) drops it
+                // instantly; an emptied buffer brings it straight back.
+                let now_empty = self.tabs[self.active].content.text().trim().is_empty();
+                if now_empty {
+                    self.empty_fade = None;
+                } else if was_empty {
+                    self.empty_fade =
+                        (!paste).then(|| (self.tabs[self.active].id, Instant::now()));
+                }
+                // A live tool's panel (regex) tracks the buffer: re-run it in
+                // place on every edit so its matches follow the text.
+                if edited {
+                    self.rerun_live_output();
                 }
                 if paste {
                     self.recompute_detections();
@@ -1445,6 +1542,35 @@ impl App {
                 Task::none()
             }
             Message::PaletteAsk => self.enter_ask_mode(),
+            Message::PanelDividerPressed => {
+                self.panel_drag = true;
+                Task::none()
+            }
+            Message::PanelDividerDragged(y) => {
+                // Window-space Y → the panel's share of the editor body, using
+                // the same band estimates as the caret overlay's flip math.
+                let win = self.window_size();
+                let bottom = win.height - view::editor::STATUSBAR_H - 1.0;
+                let body = (bottom - view::editor::TABBAR_H - 1.0).max(1.0);
+                self.panel_share =
+                    ((bottom - y) / body).clamp(PANEL_SHARE_MIN, PANEL_SHARE_MAX);
+                Task::none()
+            }
+            Message::PanelDividerReleased => {
+                if self.panel_drag {
+                    self.panel_drag = false;
+                    self.config.panel_share = Some(self.panel_share);
+                    self.config.save();
+                }
+                Task::none()
+            }
+            Message::PanelDividerReset => {
+                self.panel_drag = false;
+                self.panel_share = PANEL_SHARE_DEFAULT;
+                self.config.panel_share = None;
+                self.config.save();
+                Task::none()
+            }
             Message::DragWindow => match self.window {
                 Some(id) => window::drag(id),
                 None => Task::none(),
@@ -1772,6 +1898,10 @@ impl App {
                 iced::exit()
             }
             Message::Tick => {
+                // A finished fade needs no more animation frames.
+                if self.empty_fade.is_some_and(|(_, start)| start.elapsed() >= EMPTY_FADE) {
+                    self.empty_fade = None;
+                }
                 if self.detect_pending && self.last_edit.elapsed() >= DETECT_DEBOUNCE {
                     self.recompute_detections();
                     self.detect_pending = false;
@@ -2601,6 +2731,21 @@ impl App {
         }
     }
 
+    /// Re-run the panel's tool against the just-edited buffer when it opted
+    /// into live runs (`Tool::live`, e.g. regex), so the panel tracks the
+    /// text. An ask owns the panel slot while present and is left alone.
+    fn rerun_live_output(&mut self) {
+        if self.tabs[self.active].ask.is_some() {
+            return;
+        }
+        let Some(run) = &self.tabs[self.active].output else { return };
+        if !self.registry.get(&run.tool_id).is_some_and(|tool| tool.live()) {
+            return;
+        }
+        let (id, params, ai) = (run.tool_id.clone(), run.params.clone(), run.ai_origin);
+        self.run_with_params_ai(&id, params, ai);
+    }
+
     /// Merge `presets` over the tool's defaults, then build the run — the shared
     /// front half of a preset-driven run (catalogue runs and popup runs alike).
     fn build_run_from_presets(
@@ -2848,6 +2993,21 @@ impl App {
         replace_eligible(tab.output.as_ref(), tab.rev)
     }
 
+    /// The active run's marks when they map onto the editor buffer: the run is
+    /// current (same rev), not covered by an ask, and consumed the whole buffer
+    /// — a selection-scoped run's byte offsets don't index the editor text, so
+    /// those marks stay in the panel instead. Drives the editor's in-place
+    /// match washes and, by its absence, the panel's fallback text view.
+    pub(crate) fn editor_marked_text(&self) -> Option<&MarkedText> {
+        let tab = self.active_tab();
+        if tab.ask.is_some() {
+            return None;
+        }
+        let run = tab.output.as_ref().filter(|r| r.rev == tab.rev)?;
+        let marks = run.outcome.as_ref().ok()?.marks.as_ref()?;
+        (marks.text == tab.content.text()).then_some(marks)
+    }
+
     /// Commit the panel run's `body` into the editor, mirroring
     /// [`PopupAction::Replace`]'s bookkeeping: an undo snapshot, then the same
     /// selection / whole-buffer / extracted-fragment replace semantics, then the
@@ -3093,18 +3253,41 @@ impl App {
         // editor resizing as the panel opens is expected; losing focus is not.
         let (editor_h, divider_h, slot_h, panel): (Length, f32, Length, Element<'_, Message>) =
             if has_panel {
-                // Editor keeps the majority; the panel is capped near 40% of the body.
-                (Length::FillPortion(3), 1.0, Length::FillPortion(2), view::output::view(self, t))
+                // The split follows `panel_share` at 0.1% granularity — set by
+                // dragging the divider, clamped so neither side vanishes.
+                let units = (self.panel_share * 1000.0) as u16;
+                (
+                    Length::FillPortion(1000 - units),
+                    7.0,
+                    Length::FillPortion(units),
+                    view::output::view(self, t),
+                )
             } else {
                 (Length::Fill, 0.0, Length::Fixed(0.0), Space::new().into())
             };
 
+        // The divider doubles as the resize grip: a 7px grab band around a
+        // 1px hairline (accented mid-drag), dragged to trade editor for panel
+        // and double-clicked to reset. Cursor moves land via the drag
+        // subscription, not this widget — the pointer leaves a 7px band on
+        // the first movement.
+        let dragging = self.panel_drag;
+        let hairline = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(divider_h.min(1.0)))
+            .style(move |th| {
+                if dragging { theme::divider_active(t)(th) } else { theme::divider(t)(th) }
+            });
+        let divider = mouse_area(
+            container(hairline).width(Length::Fill).center_y(Length::Fixed(divider_h)),
+        )
+        .on_press(Message::PanelDividerPressed)
+        .on_double_click(Message::PanelDividerReset)
+        .interaction(mouse::Interaction::ResizingVertically);
+
         column![
             container(editor_area).width(Length::Fill).height(editor_h),
-            container(Space::new())
-                .width(Length::Fill)
-                .height(Length::Fixed(divider_h))
-                .style(theme::divider(t)),
+            divider,
             container(panel).width(Length::Fill).height(slot_h),
         ]
         .width(Length::Fill)
@@ -3241,6 +3424,36 @@ impl App {
     /// Whether the settings screen is what the window is showing.
     pub(crate) fn settings_open(&self) -> bool {
         self.screen == ViewKind::Settings
+    }
+
+    /// How visible the active tab's empty-state brand moment is right now:
+    /// `Some(1.0)` on an empty tab, a falling fraction while the fade-out runs
+    /// behind freshly typed text, `None` once there is settled content.
+    pub(crate) fn empty_state_opacity(&self) -> Option<f32> {
+        let tab = self.active_tab();
+        if tab.content.text().trim().is_empty() {
+            return Some(1.0);
+        }
+        let (id, start) = self.empty_fade?;
+        if id != tab.id {
+            return None;
+        }
+        let progress = start.elapsed().as_secs_f32() / EMPTY_FADE.as_secs_f32();
+        (progress < 1.0).then_some(1.0 - progress)
+    }
+
+    /// Whether anything on screen needs animation frames: a running empty-state
+    /// fade, or the pulsing ink cloud of a visible pending ask.
+    fn animating(&self) -> bool {
+        let fading = self
+            .empty_fade
+            .is_some_and(|(id, start)| id == self.active_tab().id && start.elapsed() < EMPTY_FADE);
+        let pondering = self
+            .active_tab()
+            .ask
+            .as_ref()
+            .is_some_and(|ask| matches!(ask.state, AskState::Pending));
+        self.focused && (fading || pondering)
     }
 
     /// The selected remote provider's endpoint/model/key — OpenAI or Anthropic,

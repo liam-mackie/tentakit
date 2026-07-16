@@ -19,7 +19,7 @@ use crate::config::{AiProvider, ApplyMode, ThemePref, WebBackend};
 use crate::icons::{self, icon};
 use crate::keys::Action;
 use crate::theme::{self, Tokens};
-use tentakit_core::ai::{ModelSpec, catalog};
+use tentakit_core::ai::ModelSpec;
 
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     let header = row![
@@ -100,7 +100,7 @@ fn ai_group(app: &App, t: Tokens) -> Element<'_, Message> {
     inner = inner.push(setting_row(
         t,
         "Assistant",
-        "Suggest a tool for pasted text · powers Ask",
+        "Powers Ask — free-form questions about the tab",
         provider_segments(app, t),
     ));
 
@@ -297,12 +297,12 @@ fn web_backend_segments(app: &App, t: Tokens) -> Element<'_, Message> {
     .into()
 }
 
-/// Shown when the selected provider can't drive the tool-calling loop — Ask
-/// still answers, it just can't act.
+/// Shown in the agent card when no provider is ready to drive the loop, so Ask
+/// can neither answer nor act until one is turned on.
 fn agent_inactive_hint(t: Tokens) -> Element<'static, Message> {
     row![
         icon(icons::TRIANGLE_ALERT, 13.0).color(t.warning),
-        text("Tool calling needs OpenAI, Anthropic, or a downloaded Coder model — the 0.5B answers without tools.")
+        text("Turn on a provider in AI above — OpenAI, Anthropic, or a downloaded built-in model.")
             .size(12.0)
             .color(t.fg_muted),
     ]
@@ -350,31 +350,22 @@ fn off_hint(t: Tokens) -> Element<'static, Message> {
     .into()
 }
 
-/// The built-in model picker: an "Ask model" list led by the classifier (the
-/// 0.5B that powers tool suggestions) then the Coder ask choices, each with its
-/// own download / download-in-progress / installed state. A quiet notice sits
-/// above the list when the 0.5B is missing, since suggestions can't run without
-/// it — see [`inactive_suggestions_notice`].
+/// The built-in model picker: an "Ask model" list of the Coder ask choices, each
+/// with its own download / download-in-progress / installed state. A filled radio
+/// marks the selected ask model; the selected one's Remove is disabled with a hint.
 fn builtin_block(app: &App, t: Tokens) -> Element<'_, Message> {
     let intro = iced::widget::column![
         text("Ask model").size(12.5).font(theme::semibold()).color(t.fg),
-        text("Answers free-form Ask. Tool suggestions always use the 0.5B.")
-            .size(12.0)
-            .color(t.fg_muted),
+        text("The local model that answers free-form Ask.").size(12.0).color(t.fg_muted),
     ]
     .spacing(2.0);
 
-    // Classifier first, then the Coder ask choices (the 0.5B is one of
-    // `ask_choices` too, but it's already shown as the classifier row).
     let mut col = Column::new().spacing(0.0).width(Length::Fill).push(intro);
-    if let Some(notice) = inactive_suggestions_notice(app, t) {
-        col = col.push(Space::new().height(Length::Fixed(12.0))).push(notice);
-    }
-    col = col
-        .push(Space::new().height(Length::Fixed(4.0)))
-        .push(model_row(app, t, catalog::CLASSIFIER));
-    for spec in ModelSpec::ask_choices().filter(|s| s.id != catalog::CLASSIFIER.id) {
-        col = col.push(divider(t));
+    col = col.push(Space::new().height(Length::Fixed(4.0)));
+    for (i, spec) in ModelSpec::ask_choices().enumerate() {
+        if i > 0 {
+            col = col.push(divider(t));
+        }
         col = col.push(model_row(app, t, spec));
     }
     if let Some(err) = app.download_error() {
@@ -393,66 +384,14 @@ fn builtin_block(app: &App, t: Tokens) -> Element<'_, Message> {
     col.into()
 }
 
-/// A quiet warning shown while the built-in provider is selected but its 0.5B
-/// classifier isn't installed: tool suggestions can't run until it is. Carries an
-/// inline Download that fetches just the classifier. Stands down once the 0.5B is
-/// installed, or while it's already on its way — the progress bar tells that story.
-fn inactive_suggestions_notice(app: &App, t: Tokens) -> Option<Element<'static, Message>> {
-    if app.classifier_ready() || app.classifier_downloading() {
-        return None;
-    }
-    let download = button(
-        row![
-            icon(icons::DOWNLOAD, 12.0).color(t.fg),
-            text("Download").size(11.5).font(theme::semibold()).color(t.fg),
-        ]
-        .spacing(6.0)
-        .align_y(Vertical::Center),
-    )
-    .on_press(Message::DownloadModel(catalog::CLASSIFIER))
-    .padding(pad(6.0, 11.0))
-    .style(theme::secondary_button(t));
-
-    let tint = t.mix(t.bg2, t.warning, 0.16);
-    let border = t.mix(t.bg2, t.warning, 0.34);
-    Some(
-        container(
-            row![
-                icon(icons::TRIANGLE_ALERT, 14.0).color(t.warning),
-                text("Tool suggestions inactive — the 0.5B isn't installed")
-                    .size(12.0)
-                    .color(t.fg),
-                Space::new().width(Length::Fill),
-                download,
-            ]
-            .spacing(10.0)
-            .align_y(Vertical::Center),
-        )
-        .width(Length::Fill)
-        .padding(pad(10.0, 12.0))
-        .style(move |_| iced::widget::container::Style {
-            text_color: Some(t.fg),
-            background: Some(iced::Background::Color(tint)),
-            border: iced::Border { color: border, width: 1.0, radius: 10.0.into() },
-            shadow: iced::Shadow::default(),
-            snap: true,
-        })
-        .into(),
-    )
-}
-
 /// One model in the picker: a select radio, the label/blurb/size copy, and a
-/// state-dependent action (Download / Cancel / Queued / Remove / an "Installed"
-/// badge for the classifier). Downloaded models carry a filled radio when they
-/// are the selected ask model; the selected one's Remove is disabled with a hint.
+/// state-dependent action (Download / Cancel / Remove). Downloaded models carry a
+/// filled radio when they are the selected ask model; the selected one's Remove is
+/// disabled with a hint.
 fn model_row(app: &App, t: Tokens, spec: &'static ModelSpec) -> Element<'static, Message> {
-    let is_classifier = spec.id == catalog::CLASSIFIER.id;
     let ready = app.model_downloaded(spec);
     let selected = app.ask_model_id() == spec.id;
     let downloading = app.download_in_flight(spec);
-    // Queued behind another leg of the current sequence (an ask model waiting on
-    // the classifier it auto-included) — offer no second Download button.
-    let queued = app.download_queued(spec);
 
     let mut heading = row![text(spec.label).size(13.5).font(theme::semibold()).color(t.fg)]
         .spacing(8.0)
@@ -461,17 +400,11 @@ fn model_row(app: &App, t: Tokens, spec: &'static ModelSpec) -> Element<'static,
         heading = heading.push(selected_pill(t));
     }
 
-    // The 0.5B's honest note doesn't promise it's installed — the action (badge /
-    // Download / progress) carries that. It just says what the 0.5B is for.
-    let size_note = if is_classifier {
-        format!("{} · powers tool suggestions", human_download(spec.approx_download_bytes))
-    } else {
-        format!(
-            "{} download · needs {} RAM",
-            human_download(spec.approx_download_bytes),
-            human_ram(spec.min_ram_bytes)
-        )
-    };
+    let size_note = format!(
+        "{} download · needs {} RAM",
+        human_download(spec.approx_download_bytes),
+        human_ram(spec.min_ram_bytes)
+    );
     let mut info = iced::widget::column![
         heading,
         text(spec.blurb).size(12.0).color(t.fg_muted),
@@ -479,17 +412,11 @@ fn model_row(app: &App, t: Tokens, spec: &'static ModelSpec) -> Element<'static,
     ]
     .spacing(3.0)
     .width(Length::Fill);
-    if selected && ready && !is_classifier {
+    if selected && ready {
         info = info.push(
             text("Selected for Ask — choose another model to remove")
                 .size(11.5)
                 .color(t.fg_faint),
-        );
-    }
-    // An ask model whose download will pull in the missing 0.5B says so up front.
-    if !is_classifier && !ready && !queued && downloading.is_none() && !app.classifier_ready() {
-        info = info.push(
-            text("Download includes the 0.5B for suggestions").size(11.5).color(t.fg_faint),
         );
     }
 
@@ -499,20 +426,8 @@ fn model_row(app: &App, t: Tokens, spec: &'static ModelSpec) -> Element<'static,
             .padding(pad(7.0, 12.0))
             .style(theme::secondary_button(t))
             .into()
-    } else if queued {
-        container(text("Queued").size(12.0).color(t.fg_faint)).padding(pad(7.0, 4.0)).into()
     } else if ready {
-        if is_classifier {
-            row![
-                icon(icons::CHECK, 14.0).color(t.success),
-                text("Installed").size(12.5).font(theme::semibold()).color(t.success),
-            ]
-            .spacing(7.0)
-            .align_y(Vertical::Center)
-            .into()
-        } else {
-            remove_button(t, spec, !selected)
-        }
+        remove_button(t, spec, !selected)
     } else {
         download_button(t, spec)
     };
@@ -523,7 +438,7 @@ fn model_row(app: &App, t: Tokens, spec: &'static ModelSpec) -> Element<'static,
 
     let mut col = Column::new().spacing(10.0).width(Length::Fill).push(header);
     if let Some((received, total)) = downloading {
-        col = col.push(progress_line(t, received, total, app.download_step(), spec.label));
+        col = col.push(progress_line(t, received, total));
     }
     container(col).padding(pad(12.0, 0.0)).into()
 }
@@ -590,28 +505,15 @@ fn remove_button(t: Tokens, spec: &'static ModelSpec, enabled: bool) -> Element<
     .into()
 }
 
-/// The per-model download progress: a byte counter over a thin accent bar. In a
-/// multi-leg sequence (an ask-model download that auto-included the classifier),
-/// `step` is `(leg, total)` and the head names the current file — "1/2 Qwen2.5
-/// 0.5B" — so the user sees which model is downloading and how many remain.
-fn progress_line(
-    t: Tokens,
-    received: u64,
-    total: Option<u64>,
-    step: Option<(usize, usize)>,
-    label: &str,
-) -> Element<'static, Message> {
+/// The per-model download progress: a byte counter over a thin accent bar.
+fn progress_line(t: Tokens, received: u64, total: Option<u64>) -> Element<'static, Message> {
     let fraction = total.map(|tot| received as f32 / tot.max(1) as f32).unwrap_or(0.0);
     let counts = match total {
         Some(tot) => format!("{} / {}", mb(received), mb(tot)),
         None => mb(received),
     };
-    let head_label = match step {
-        Some((leg, legs)) if legs > 1 => format!("{leg}/{legs} {label}"),
-        _ => "Downloading…".to_string(),
-    };
     let head = row![
-        text(head_label).size(12.0).color(t.fg_muted),
+        text("Downloading…").size(12.0).color(t.fg_muted),
         Space::new().width(Length::Fill),
         text(counts).size(12.0).font(theme::mono()).color(t.fg_muted),
     ]

@@ -326,12 +326,9 @@ fn place<'a>(
 }
 
 /// The suggestion chip: `✦ <label> · <action> ⌘⏎`, clicking it opens the popup.
-/// An AI-sourced suggestion reads `✦ AI · <tool>`; a selection-scoped heuristic
-/// reads "<label> in selection".
+/// A selection-scoped heuristic reads "<label> in selection".
 fn caret_chip<'a>(app: &'a App, t: Tokens, d: &'a Detection) -> Element<'a, Message> {
-    let label = if app.detections_from_ai {
-        format!("AI · {}", d.label)
-    } else if app.detect_on_selection {
+    let label = if app.detect_on_selection {
         format!("{} in selection · {}", d.label, d.action)
     } else {
         format!("{} · {}", d.label, d.action)

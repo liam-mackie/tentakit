@@ -9,8 +9,7 @@
 //! round-trip can never drop a field it didn't know about.
 
 use super::{
-    AgentEvent, AiError, PingError, PingReport, Provider, Suggestion, ToolCall, ToolCallResult,
-    ToolDef,
+    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -22,9 +21,6 @@ use std::time::{Duration, Instant};
 /// count against the cap.
 const MAX_ASK_TOKENS: usize = 1024;
 const MAX_AGENT_TOKENS: usize = 8192;
-/// Classification only needs a tool id, but the budget must absorb a little
-/// incidental thinking on models where it is always on.
-const MAX_CLASSIFY_TOKENS: usize = 512;
 /// A ping only proves the endpoint answers; it never needs real output.
 const PING_MAX_TOKENS: usize = 8;
 
@@ -233,17 +229,6 @@ impl Provider for Anthropic {
         let messages = vec![json!({"role": "user", "content": user})];
         let resp = self.send(&self.body(system, &messages, None, false, MAX_ASK_TOKENS, false))?;
         answer_or_refusal(&resp)
-    }
-
-    fn classify(
-        &self,
-        input: &str,
-        tools: &[(&str, &str, &str)],
-    ) -> Result<Vec<Suggestion>, AiError> {
-        let prompt = super::build_classify_prompt(input, tools);
-        let messages = vec![json!({"role": "user", "content": prompt})];
-        let resp = self.send(&self.body("", &messages, None, false, MAX_CLASSIFY_TOKENS, false))?;
-        Ok(super::parse_suggestion(&answer_or_refusal(&resp)?, tools))
     }
 
     fn ask_agentic(

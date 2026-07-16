@@ -8,7 +8,7 @@ use iced::widget::{
 use iced::{Element, Length};
 
 use super::{copy_button, error_banner, status_color, truncate};
-use crate::app::{App, AskRun, AskState, CopyMark, Message, ToolRun, pad, plural};
+use crate::app::{App, AskRun, AskState, CopyMark, Message, PATTERN_ID, ToolRun, pad, plural};
 use crate::icons::{self, icon};
 use crate::keys::Action;
 use crate::theme::{self, Tokens};
@@ -220,9 +220,10 @@ fn expression_body<'a>(
     let mut col = Column::new().spacing(8.0).width(Length::Fill);
     for (i, spec) in exprs.iter().enumerate() {
         // The first expression is the tool's program (the pattern); its row
-        // carries the at-a-glance verdict.
+        // carries the at-a-glance verdict and the id ⌘F focuses.
         let status = (i == 0).then(|| expression_status(t, run)).flatten();
-        col = col.push(expression_row(t, spec, &run.params, status));
+        let id = (i == 0).then_some(PATTERN_ID);
+        col = col.push(expression_row(t, spec, &run.params, status, id));
     }
 
     let mut inner = Column::new().spacing(14.0).width(Length::Fill);
@@ -260,6 +261,9 @@ fn expression_body<'a>(
                 inner = inner.push(result);
             }
             inner = inner.push(sections(app, t, out));
+            if let Some(more) = show_more(t, out) {
+                inner = inner.push(more);
+            }
         }
     }
     col = col.push(
@@ -277,21 +281,46 @@ fn expression_row<'a>(
     spec: &'a ParamSpec,
     params: &'a Params,
     status: Option<Element<'a, Message>>,
+    id: Option<&'static str>,
 ) -> Element<'a, Message> {
     let key = spec.key.to_string();
-    let input = text_input(spec.label, params.get_or(spec.key, &spec.default))
+    let mut input = text_input(spec.label, params.get_or(spec.key, &spec.default))
         .on_input(move |v| Message::SetParam(key.clone(), v))
         .font(theme::mono())
         .size(13.0)
         .padding(pad(7.0, 10.0))
         .width(Length::Fill)
         .style(theme::param_input(t));
+    if let Some(id) = id {
+        input = input.id(id);
+    }
     let mut row = Row::new().spacing(10.0).align_y(Vertical::Center);
     row = row.push(input);
     if let Some(status) = status {
         row = row.push(status);
     }
     row.into()
+}
+
+/// The "Show more" control under a truncated match list: raises the run's
+/// section `limit` by another page. Absent once every match has a section.
+/// The anchored sections are exactly the per-match ones, so counting them is
+/// counting what's shown — no reparsing of the limit param needed.
+fn show_more(t: Tokens, out: &Output) -> Option<Element<'_, Message>> {
+    const PAGE: usize = 100;
+    let total = out.marks.as_ref()?.match_count;
+    let shown = out.sections.iter().filter(|s| s.anchor.is_some()).count();
+    if shown == 0 || total <= shown {
+        return None;
+    }
+    let more = (total - shown).min(PAGE);
+    Some(
+        button(text(format!("Show {more} more")).size(12.0).color(t.fg_muted))
+            .on_press(Message::SetParam("limit".to_string(), (shown + PAGE).to_string()))
+            .padding(pad(6.0, 12.0))
+            .style(theme::secondary_button(t))
+            .into(),
+    )
 }
 
 /// The pattern row's right-edge verdict: a live match count, or "invalid"
@@ -368,14 +397,25 @@ fn marked_text<'a>(t: Tokens, marked: &'a MarkedText) -> Element<'a, Message> {
 }
 
 fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message> {
+    // Anchored sections (regex matches) get a jump-to-source icon, but only
+    // while the run's offsets actually index the editor buffer — the same
+    // gate as the editor's in-place washes.
+    let jumpable = app.editor_marked_text().is_some();
     let mut col = Column::new().spacing(16.0).width(Length::Fill);
     // A flattened index across every section, so each row's copy button targets
     // the same row the app's `output_row_value` resolves.
     let mut flat = 0usize;
     for section in &out.sections {
         let mut block = Column::new().spacing(6.0).width(Length::Fill);
-        block = block
-            .push(text(section.title.clone()).size(10.5).font(theme::semibold()).color(t.fg_faint));
+        let title: Element<'a, Message> =
+            text(section.title.clone()).size(10.5).font(theme::semibold()).color(t.fg_faint).into();
+        block = block.push(match section.anchor.filter(|_| jumpable) {
+            Some(offset) => row![title, jump_button(t, offset)]
+                .spacing(6.0)
+                .align_y(Vertical::Center)
+                .into(),
+            None => title,
+        });
         for r in &section.rows {
             let value =
                 text(r.value.clone()).size(13.0).font(theme::mono()).color(status_color(t, r.status));
@@ -411,6 +451,18 @@ fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message
         col = col.push(block);
     }
     col.into()
+}
+
+/// The jump icon beside an anchored section's title (a regex match): clicking
+/// moves the editor caret to the match, scrolling its line into view.
+fn jump_button(t: Tokens, offset: usize) -> Element<'static, Message> {
+    let control: Element<'static, Message> =
+        button(icon(icons::LOCATE, 12.0).color(t.fg_faint))
+            .on_press(Message::JumpToOffset(offset))
+            .padding(pad(2.0, 4.0))
+            .style(theme::icon_button(t))
+            .into();
+    with_hint(t, control, Some("Go to match in editor"))
 }
 
 /// A quiet per-row copy button at the row end that brightens on hover and flashes

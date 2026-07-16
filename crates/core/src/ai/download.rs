@@ -4,10 +4,7 @@
 //! renamed on success, so a half-finished download never looks complete; a
 //! `.part` resumes via an HTTP Range request when possible.
 //!
-//! Layout: `<models_dir>/<model-id>/model.gguf` + `tokenizer.json`. The
-//! originally-bundled 0.5B once lived flat in `<models_dir>`; those files are
-//! still found in place (see [`resolve`]) so existing installs are never
-//! re-downloaded.
+//! Layout: `<models_dir>/<model-id>/model.gguf` + `tokenizer.json`.
 
 use super::catalog::ModelSpec;
 use std::ffi::OsString;
@@ -40,8 +37,7 @@ const CHUNK: usize = 64 * 1024;
 /// Download `spec`'s weights and tokenizer into their per-model directory under
 /// `dir`. `progress` is called as bytes arrive with `(asset, bytes_done,
 /// total_bytes)`; `total` is `None` if the server withheld a length. A model
-/// already present on disk (per [`is_ready`], including the legacy flat layout)
-/// is a no-op — nothing re-downloads.
+/// already present on disk (per [`is_ready`]) is a no-op — nothing re-downloads.
 pub fn download(
     spec: &ModelSpec,
     dir: impl AsRef<Path>,
@@ -67,17 +63,11 @@ pub fn is_ready(spec: &ModelSpec, dir: impl AsRef<Path>) -> bool {
     resolve(spec, dir.as_ref()).is_some()
 }
 
-/// Delete `spec`'s files under `dir` (both the per-model directory and, for the
-/// bundled 0.5B, any legacy flat files), then drop the now-empty directory.
-/// Missing files are not an error.
+/// Delete `spec`'s files under `dir`, then drop the now-empty per-model
+/// directory. Missing files are not an error.
 pub fn remove(spec: &ModelSpec, dir: impl AsRef<Path>) -> std::io::Result<()> {
     let dir = dir.as_ref();
-    let mut targets = vec![spec.model_path(dir), spec.tokenizer_path(dir)];
-    if let Some((model, tok)) = spec.legacy_flat_paths(dir) {
-        targets.push(model);
-        targets.push(tok);
-    }
-    for path in targets {
+    for path in [spec.model_path(dir), spec.tokenizer_path(dir)] {
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -91,21 +81,10 @@ pub fn remove(spec: &ModelSpec, dir: impl AsRef<Path>) -> std::io::Result<()> {
 }
 
 /// The existing `(weights, tokenizer)` paths for `spec` under `dir`, or `None`
-/// if either is missing. Prefers the per-model layout and falls back to the
-/// legacy flat layout for the bundled 0.5B — the migration path that keeps
-/// pre-catalogue installs working without a re-download.
+/// if either is missing.
 pub(crate) fn resolve(spec: &ModelSpec, dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let (model, tok) = (spec.model_path(dir), spec.tokenizer_path(dir));
-    if model.is_file() && tok.is_file() {
-        return Some((model, tok));
-    }
-    if let Some((model, tok)) = spec.legacy_flat_paths(dir)
-        && model.is_file()
-        && tok.is_file()
-    {
-        return Some((model, tok));
-    }
-    None
+    (model.is_file() && tok.is_file()).then_some((model, tok))
 }
 
 /// Stream `url` to `final_path`, resuming a prior `.part` and revealing the
@@ -187,7 +166,7 @@ fn part_path(final_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::catalog::{QWEN2_5_0_5B_INSTRUCT, QWEN2_5_CODER_3B_INSTRUCT};
+    use crate::ai::catalog::QWEN2_5_CODER_3B_INSTRUCT;
 
     /// A scratch dir unique to each test, cleaned on drop.
     struct TempDir(PathBuf);
@@ -243,49 +222,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_flat_0_5b_is_found_without_re_download() {
-        // Simulate a pre-catalogue install: 0.5B files flat in the models dir.
-        let d = TempDir::new("legacy");
-        let spec = &QWEN2_5_0_5B_INSTRUCT;
-        let (flat_model, flat_tok) = spec.legacy_flat_paths(d.path()).unwrap();
-        touch(&flat_model);
-        touch(&flat_tok);
-
-        // The per-model layout is absent, yet the model resolves (to the flat
-        // files) and reports ready — so nothing would be re-downloaded.
-        assert!(!spec.model_path(d.path()).exists());
-        assert!(is_ready(spec, d.path()));
-        let (model, tok) = resolve(spec, d.path()).unwrap();
-        assert_eq!(model, flat_model);
-        assert_eq!(tok, flat_tok);
-    }
-
-    #[test]
-    fn per_model_layout_wins_over_legacy_flat() {
-        let d = TempDir::new("bothlayouts");
-        let spec = &QWEN2_5_0_5B_INSTRUCT;
-        let (flat_model, flat_tok) = spec.legacy_flat_paths(d.path()).unwrap();
-        touch(&flat_model);
-        touch(&flat_tok);
-        touch(&spec.model_path(d.path()));
-        touch(&spec.tokenizer_path(d.path()));
-        let (model, _) = resolve(spec, d.path()).unwrap();
-        assert_eq!(model, spec.model_path(d.path()), "per-model layout should be preferred");
-    }
-
-    #[test]
-    fn remove_clears_both_layouts_and_dir() {
+    fn remove_clears_files_and_dir() {
         let d = TempDir::new("remove");
-        let spec = &QWEN2_5_0_5B_INSTRUCT;
-        let (flat_model, flat_tok) = spec.legacy_flat_paths(d.path()).unwrap();
-        touch(&flat_model);
-        touch(&flat_tok);
+        let spec = &QWEN2_5_CODER_3B_INSTRUCT;
         touch(&spec.model_path(d.path()));
         touch(&spec.tokenizer_path(d.path()));
 
         remove(spec, d.path()).unwrap();
         assert!(!is_ready(spec, d.path()));
-        assert!(!flat_model.exists() && !flat_tok.exists());
         assert!(!spec.dir(d.path()).exists(), "empty per-model dir should be removed");
         // Removing again is a no-op, not an error.
         remove(spec, d.path()).unwrap();

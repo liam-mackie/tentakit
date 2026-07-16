@@ -1,5 +1,5 @@
 //! The one abstraction everything hangs off. Every tool is the same shape, so
-//! the CLI, the UI, and the AI router can enumerate and invoke tools uniformly.
+//! the CLI and the UI can enumerate and invoke tools uniformly.
 
 use std::collections::BTreeMap;
 
@@ -103,11 +103,19 @@ impl Row {
 pub struct Section {
     pub title: String,
     pub rows: Vec<Row>,
+    /// A byte offset into the tool's input this section points at (a regex
+    /// match's start), when it has one — the UI hangs jump-to-source
+    /// affordances off it.
+    pub anchor: Option<usize>,
 }
 
 impl Section {
     pub fn new(title: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { title: title.into(), rows }
+        Self { title: title.into(), rows, anchor: None }
+    }
+    pub fn anchor(mut self, offset: usize) -> Self {
+        self.anchor = Some(offset);
+        self
     }
 }
 
@@ -302,24 +310,17 @@ pub trait Tool: Send + Sync {
     fn keywords(&self) -> &'static [&'static str] {
         &[]
     }
-    /// Whether this tool is kept out of every AI path — the classifier's candidate
-    /// list and any AI-driven suggestion. A tool with real side effects (see
-    /// `shell.run`) opts out so the model can never route to it; it stays reachable
-    /// only where the user names it directly (palette, CLI).
-    fn ai_excluded(&self) -> bool {
-        false
-    }
-    /// Whether this tool exists only for the agentic `ask` loop to call, never for
-    /// pasted-text classification. The `web.*` tools set this: the router must not
-    /// suggest "search the web" for a decoded blob, but the agent may reach for it.
-    fn agent_only(&self) -> bool {
-        false
-    }
     /// Whether the UI should re-run this tool on every edit of the input
     /// buffer while its panel is showing. Only for tools that are cheap and
     /// pure over their input (regex matching); default runs stay snapshots.
     fn live(&self) -> bool {
         false
+    }
+    /// Whether the UI may offer committing this tool's output back into the
+    /// editor (the panel's Replace / ⌘⏎). A tool whose body isn't a
+    /// transformation of the input (regex's match list) opts out.
+    fn replaceable(&self) -> bool {
+        true
     }
     fn params(&self) -> Vec<ParamSpec> {
         Vec::new()

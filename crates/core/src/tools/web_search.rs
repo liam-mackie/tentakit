@@ -40,9 +40,6 @@ impl Tool for WebSearch {
     fn keywords(&self) -> &'static [&'static str] {
         &["web", "search", "google", "duckduckgo", "lookup", "find"]
     }
-    fn agent_only(&self) -> bool {
-        true
-    }
     fn params(&self) -> Vec<ParamSpec> {
         vec![
             ParamSpec::text("query", "Query", ""),

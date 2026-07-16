@@ -35,21 +35,12 @@ fn header(app: &App, t: Tokens) -> Element<'static, Message> {
     let mut bar = Row::new().spacing(8.0).align_y(Vertical::Center);
     if let Some(d) = app.popup_detection() {
         bar = bar.push(icon(icons::SPARKLES, 13.0).color(t.accent));
-        if app.detections_from_ai {
-            bar = bar.push(
-                container(text("AI").size(10.5).font(theme::bold()).color(t.accent))
-                    .padding(pad(2.0, 7.0))
-                    .style(theme::pill(t.accent_soft, t.accent)),
-            );
-            bar = bar.push(text(d.label.clone()).size(13.0).font(theme::semibold()).color(t.fg));
-        } else {
-            bar = bar.push(
-                text(format!("{} · {}", d.label, d.action))
-                    .size(13.0)
-                    .font(theme::semibold())
-                    .color(t.fg),
-            );
-        }
+        bar = bar.push(
+            text(format!("{} · {}", d.label, d.action))
+                .size(13.0)
+                .font(theme::semibold())
+                .color(t.fg),
+        );
     }
 
     if app.detections.len() > 1 {
@@ -71,22 +62,7 @@ fn header(app: &App, t: Tokens) -> Element<'static, Message> {
         }
     }
 
-    let mut head = Column::new().spacing(5.0).width(Length::Fill).push(bar);
-    // When an AI run fell back to a fragment, say which text it acted on.
-    if let Some(fragment) = app.run_extracted() {
-        head = head.push(
-            row![
-                text("on").size(11.0).color(t.fg_faint),
-                container(text(truncate(fragment, 40)).size(11.0).font(theme::mono()).color(t.fg_muted))
-                    .padding(pad(1.0, 6.0))
-                    .style(theme::tile(t)),
-            ]
-            .spacing(6.0)
-            .align_y(Vertical::Center),
-        );
-    }
-
-    container(head).width(Length::Fill).padding(pad(10.0, 14.0)).into()
+    container(bar).width(Length::Fill).padding(pad(10.0, 14.0)).into()
 }
 
 fn rows(app: &App, t: Tokens) -> Element<'static, Message> {

@@ -20,10 +20,10 @@ use iced::{
     Theme, mouse, window,
 };
 use tentakit_core::ai::{
-    AgentEvent, Anthropic, AskMode, Builtin, ModelSpec, PingError, PingReport, ProviderConfig,
-    ProviderKind, Remote, Suggestion, ToolCall, build_ask, catalog, download, now as ai_now,
+    AgentEvent, Anthropic, AskMode, ModelSpec, PingError, PingReport, ProviderConfig, ProviderKind,
+    Remote, ToolCall, build_ask, download, now as ai_now,
 };
-use tentakit_core::detect::{detect, extract_for_tool};
+use tentakit_core::detect::detect;
 use tentakit_core::{Detection, Input, MarkedText, Output, ParamSpec, Params, Registry, RowStatus};
 use tray_icon::TrayIcon;
 
@@ -70,7 +70,7 @@ pub enum Bridge {
 static BRIDGE_TX: OnceLock<mpsc::UnboundedSender<Bridge>> = OnceLock::new();
 static BRIDGE_RX: Mutex<Option<mpsc::UnboundedReceiver<Bridge>>> = Mutex::new(None);
 
-/// Worker threads (model download, AI classification) post ready-made messages
+/// Worker threads (model download, background AI asks) post ready-made messages
 /// here; the `worker_stream` subscription forwards them into the runtime. Same
 /// channel shape as the bridge, but the payload is already a [`Message`].
 static WORKER_TX: OnceLock<mpsc::UnboundedSender<Message>> = OnceLock::new();
@@ -142,7 +142,7 @@ fn bridge_stream() -> impl iced::futures::Stream<Item = Message> {
 }
 
 /// The worker subscription: forwards messages posted by background threads
-/// (download progress, AI classifications) into the event loop.
+/// (download progress, ask answers) into the event loop.
 fn worker_stream() -> impl iced::futures::Stream<Item = Message> {
     use iced::futures::{SinkExt, StreamExt};
 
@@ -206,6 +206,7 @@ fn action_message(action: Action) -> Message {
         Action::NextTab => Message::NextTab,
         Action::PrevTab => Message::PrevTab,
         Action::CopyOutput => Message::CopyOutput,
+        Action::Find => Message::OpenFind,
         Action::Settings => Message::OpenSettings,
         Action::Save => Message::Save,
         Action::SaveAs => Message::SaveAs,
@@ -345,9 +346,9 @@ pub(crate) struct Tab {
     /// ask supersede one another.
     pub ask: Option<AskRun>,
     pub dirty: bool,
-    /// Bumped on every content edit. AI classifications are pinned to the
-    /// revision they saw, so an edit invalidates a stale suggestion while a mere
-    /// caret move (same revision) keeps it.
+    /// Bumped on every content edit. A panel run's freshness gate and the
+    /// dismissed-chip key are pinned to the revision they saw, so an edit
+    /// invalidates them while a mere caret move (same revision) keeps them.
     pub rev: u64,
     /// This tab's undo/redo timeline. Edits coalesce; conversions and popup
     /// commits record as atomic steps.
@@ -415,13 +416,6 @@ pub(crate) struct ToolRun {
     pub specs: Vec<ParamSpec>,
     pub params: Params,
     pub outcome: Result<Output, String>,
-    /// Whether this run came from an AI suggestion — carried so param re-runs
-    /// keep the fragment-extraction fallback rather than dead-ending again.
-    pub ai_origin: bool,
-    /// The embedded fragment the tool actually ran on, when the whole input
-    /// failed and an AI run fell back to a substring. Drives the popup note and
-    /// makes Replace target just that fragment.
-    pub extracted: Option<String>,
     /// The owning tab's `rev` at the moment this run was built. `run.rev ==
     /// tab.rev` means the buffer is untouched since, which gates ⌘⏎
     /// replace-with-output on a result that still matches what's on screen.
@@ -466,7 +460,7 @@ pub(crate) enum AskAvail {
     Ready,
     /// AI is off.
     Off,
-    /// Built-in selected but the model isn't downloaded.
+    /// Built-in selected but the chosen ask model isn't downloaded.
     ModelMissing,
     /// Remote selected but no model name is set.
     RemoteUnset,
@@ -552,48 +546,15 @@ pub(crate) struct Candidate {
     pub status: Option<RowStatus>,
 }
 
-/// An in-progress built-in model download sequence the UI is reflecting.
-/// `queue` is the models to fetch in order: length 1 for a plain download, or
-/// the classifier followed by the chosen ask model when an ask-model download
-/// auto-includes the 0.5B that powers tool suggestions. `index` is the leg
-/// currently transferring (so the picker shows the bar on the right row);
-/// `cancel` lets the worker's progress callback stop reporting and stops the
-/// whole sequence; `gen` fences stale events from a superseded leg or run.
+/// An in-progress built-in model download the UI is reflecting. `spec` is the
+/// model being fetched; `cancel` lets the worker's progress callback stop
+/// reporting; `generation` fences stale events from a superseded run.
 struct Download {
-    queue: Vec<&'static ModelSpec>,
-    index: usize,
+    spec: &'static ModelSpec,
     received: u64,
     total: Option<u64>,
     cancel: Arc<AtomicBool>,
     generation: u64,
-}
-
-impl Download {
-    /// The model currently transferring.
-    fn current(&self) -> &'static ModelSpec {
-        self.queue[self.index]
-    }
-
-    /// Move to the next leg, resetting the byte counters and adopting
-    /// `generation` for the fresh worker; returns the leg to start, or `None`
-    /// when the last leg is already done and the sequence is complete.
-    fn advance(&mut self, generation: u64) -> Option<&'static ModelSpec> {
-        (self.index + 1 < self.queue.len()).then(|| {
-            self.index += 1;
-            self.received = 0;
-            self.total = None;
-            self.generation = generation;
-            self.current()
-        })
-    }
-}
-
-/// A sticky AI classification, pinned to the tab + revision it was computed for,
-/// so a caret move keeps showing it but an edit (a new revision) drops it.
-struct AiResult {
-    tab_id: u64,
-    rev: u64,
-    detections: Vec<Detection>,
 }
 
 /// Tracks a suggestion chip the user dismissed with Esc. Dismissal is pinned to
@@ -643,9 +604,6 @@ pub(crate) struct App {
     /// Whether the live detections were computed from the editor's selection
     /// rather than the whole buffer, so the chip can label them as such.
     pub(crate) detect_on_selection: bool,
-    /// Whether the live detections came from the AI classifier rather than the
-    /// heuristics, so the chip and popup can badge them as AI.
-    pub(crate) detections_from_ai: bool,
     detect_pending: bool,
     last_edit: Instant,
     /// The empty-state fade-out: `(tab id, when typing started)` while the
@@ -660,18 +618,14 @@ pub(crate) struct App {
     /// the button releases.
     panel_drag: bool,
 
-    /// Where the built-in model lives (`data_dir/models`) and whether both files
-    /// are present. `model_ready` is cached and refreshed on download/remove.
+    /// Where the built-in models live (`data_dir/models`) and whether the
+    /// currently selected ask model's files are present. `model_ready` is cached
+    /// and refreshed on download/remove and when the selected model changes.
     ai_models_dir: PathBuf,
     model_ready: bool,
     download: Option<Download>,
     download_gen: u64,
     download_error: Option<String>,
-    /// The last AI classification (kept until its revision is edited away) and
-    /// the tab+revision key we already asked about, so we dispatch at most once.
-    ai_result: Option<AiResult>,
-    ai_dispatched: Option<(u64, u64)>,
-    ai_warned: bool,
     /// Next id handed to a dispatched ask; bumping it supersedes any pending one.
     next_ask_id: u64,
 
@@ -728,9 +682,6 @@ pub(crate) struct App {
     shot_path: Option<String>,
     shot_countdown: u8,
     shot_fired: bool,
-    /// TENTAKIT_POPUP: open the caret popup on the primary detection. Honoured at
-    /// boot and again when an async AI classification first arrives.
-    popup_boot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -768,6 +719,12 @@ pub(crate) enum Message {
     CopyRow(usize),
     OpenOutputAsTab,
     CloseOutput,
+    /// ⌘F: open the regex tester as the find surface, pattern input focused
+    /// with its text selected.
+    OpenFind,
+    /// A match section's jump icon: move the caret to this byte offset of the
+    /// buffer, scrolling it into view.
+    JumpToOffset(usize),
 
     OpenPopup(usize),
     ClosePopup,
@@ -806,7 +763,7 @@ pub(crate) enum Message {
     /// A background ping finished; applied only if it is still the current test.
     RemoteTested { id: u64, result: Result<PingReport, String> },
     CopyStoragePath(usize),
-    /// Download a specific catalogue model (the classifier or an ask choice).
+    /// Download a specific catalogue ask model.
     DownloadModel(&'static ModelSpec),
     CancelDownload,
     /// Remove a specific catalogue model's files.
@@ -816,8 +773,6 @@ pub(crate) enum Message {
     DownloadProgress { generation: u64, received: u64, total: Option<u64> },
     DownloadDone { generation: u64 },
     DownloadFailed { generation: u64, error: String },
-    AiClassified { tab_id: u64, rev: u64, suggestions: Vec<Suggestion> },
-    AiFailed(String),
     /// A background ask finished. Applied only if tab `tab_id` still holds a
     /// pending ask with this `id`; otherwise dropped (superseded or closed).
     AskAnswered { tab_id: u64, id: u64, result: Result<String, String> },
@@ -874,6 +829,8 @@ pub(crate) enum Message {
 pub(crate) const PALETTE_ID: &str = "tentakit-palette";
 pub(crate) const EDITOR_ID: &str = "tentakit-editor";
 pub(crate) const RENAME_ID: &str = "tentakit-rename";
+/// The panel's primary expression input (the regex pattern), the ⌘F target.
+pub(crate) const PATTERN_ID: &str = "tentakit-pattern";
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -940,12 +897,9 @@ impl App {
         // harness can grab the recording state.
         let record_boot =
             std::env::var("TENTAKIT_RECORD").ok().and_then(|k| Action::from_config_key(&k));
-        // Kicks off a built-in model download at boot so the capture/dev harness
-        // can exercise the real download path without a button click. TENTAKIT_DL=1
-        // fetches the classifier; TENTAKIT_DL_MODEL=<id> fetches a specific
-        // catalogue model, auto-including the classifier when it is missing — the
-        // way to drive the sequential "1/2 …" progress for real.
-        let dl_boot = std::env::var("TENTAKIT_DL").as_deref() == Ok("1");
+        // TENTAKIT_DL_MODEL=<id> kicks off a built-in model download at boot so
+        // the capture/dev harness can exercise the real download path without a
+        // button click.
         let dl_model_boot = std::env::var("TENTAKIT_DL_MODEL").ok().and_then(|id| ModelSpec::find(&id));
         let no_hotkey = std::env::var("TENTAKIT_NO_HOTKEY").as_deref() == Ok("1");
         let shot_path = std::env::var("TENTAKIT_SHOT").ok();
@@ -995,13 +949,15 @@ impl App {
             }
         }
 
-        // The built-in model lives under the (env-overridable) data dir. Cache
-        // readiness once so the hot paths (detection, provider build) don't stat.
+        // The built-in models live under the (env-overridable) data dir. Cache
+        // the selected ask model's readiness once so the hot paths (provider
+        // build, ask availability) don't stat.
         let ai_models_dir = config::data_dir().map(|d| d.join("models")).unwrap_or_default();
-        let model_ready = Builtin::is_ready(&ai_models_dir);
+        let model_ready =
+            download::is_ready(ModelSpec::by_id(&config.ai.builtin_ask_model), &ai_models_dir);
 
         // TENTAKIT_SHOT_DELAY_MS lengthens the pre-capture countdown so an async
-        // classification has time to land before the frame is grabbed.
+        // ask has time to land before the frame is grabbed.
         let shot_countdown = std::env::var("TENTAKIT_SHOT_DELAY_MS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -1034,7 +990,6 @@ impl App {
             index_dirty,
             detections: Vec::new(),
             detect_on_selection: false,
-            detections_from_ai: false,
             detect_pending: false,
             last_edit: Instant::now(),
             empty_fade: None,
@@ -1045,9 +1000,6 @@ impl App {
             download: None,
             download_gen: 0,
             download_error: None,
-            ai_result: None,
-            ai_dispatched: None,
-            ai_warned: false,
             next_ask_id: 0,
             palette_open,
             palette_ask,
@@ -1077,7 +1029,6 @@ impl App {
             shot_path,
             shot_countdown,
             shot_fired: false,
-            popup_boot,
         };
 
         app.recompute_detections();
@@ -1090,7 +1041,7 @@ impl App {
                 for (k, v) in boot_params {
                     params.set(k, v);
                 }
-                app.run_with_params_ai(&tool_id, params.with_defaults(&specs), false);
+                app.run_with_params(&tool_id, params.with_defaults(&specs));
             }
         }
         // TENTAKIT_REPLACE commits that run's output straight back into the
@@ -1105,8 +1056,6 @@ impl App {
         }
         if let Some(spec) = dl_model_boot {
             app.start_download(spec);
-        } else if dl_boot {
-            app.start_download(catalog::CLASSIFIER);
         }
         // A boot ask needs a usable provider; when AI is off or unready it is
         // silently skipped (the UI path routes to Settings instead).
@@ -1385,9 +1334,8 @@ impl App {
                     self.open_popup_for(0);
                 } else if let Some(run) = &self.tabs[self.active].output {
                     let id = run.tool_id.clone();
-                    let ai = run.ai_origin;
                     let params = run.params.clone();
-                    self.run_with_params_ai(&id, params, ai);
+                    self.run_with_params(&id, params);
                 }
                 Task::none()
             }
@@ -1399,10 +1347,9 @@ impl App {
             Message::SetParam(key, value) => {
                 if let Some(run) = &self.tabs[self.active].output {
                     let id = run.tool_id.clone();
-                    let ai = run.ai_origin;
                     let mut params = run.params.clone();
                     params.set(key, value);
-                    self.run_with_params_ai(&id, params, ai);
+                    self.run_with_params(&id, params);
                 }
                 Task::none()
             }
@@ -1446,6 +1393,8 @@ impl App {
                 self.copied = None;
                 Task::none()
             }
+            Message::OpenFind => self.open_find(),
+            Message::JumpToOffset(offset) => self.jump_to_offset(offset),
 
             Message::OpenPopup(i) => {
                 self.open_popup_for(i);
@@ -1593,12 +1542,8 @@ impl App {
             Message::SetAiProvider(provider) => {
                 self.config.ai.provider = provider;
                 self.config.save();
-                // A provider change re-opens the door to classifying the current
-                // buffer (or closes it); drop the dispatch guard so it re-fires.
-                self.ai_dispatched = None;
                 // A stale test result no longer describes the selected provider.
                 self.ping = None;
-                self.recompute_detections();
                 Task::none()
             }
             Message::SetRemoteEndpoint(value) => {
@@ -1616,7 +1561,6 @@ impl App {
                     _ => self.config.ai.openai_model = value,
                 }
                 self.config.save();
-                self.ai_dispatched = None;
                 self.ping = None;
                 Task::none()
             }
@@ -1676,10 +1620,9 @@ impl App {
             Message::CancelDownload => {
                 // The core downloader can't be stopped mid-stream (its progress
                 // callback returns `()`), so cancel means: stop reporting, drop
-                // the UI's view of the whole sequence, and fence its eventual
-                // result by bumping the generation. The current leg finishes in
-                // the background; no queued leg starts (Done no longer matches,
-                // and there is no sequence left to advance).
+                // the UI's view of the download, and fence its eventual result by
+                // bumping the generation. The transfer finishes in the background,
+                // but its Done no longer matches, so nothing lands.
                 if let Some(dl) = &self.download {
                     dl.cancel.store(true, Ordering::Relaxed);
                 }
@@ -1694,6 +1637,9 @@ impl App {
             Message::SelectAskModel(spec) => {
                 self.config.ai.builtin_ask_model = spec.id.to_string();
                 self.config.save();
+                // A different model has its own readiness — the newly selected
+                // one may or may not be downloaded.
+                self.refresh_model_ready();
                 Task::none()
             }
             Message::DownloadProgress { generation, received, total } => {
@@ -1707,29 +1653,10 @@ impl App {
             }
             Message::DownloadDone { generation } => {
                 if self.download.as_ref().is_some_and(|d| d.generation == generation) {
-                    // The leg that just finished may have been the classifier —
-                    // refresh readiness so the picker and the suggestions notice
-                    // update the instant it lands, even mid-sequence.
-                    self.model_ready = Builtin::is_ready(&self.ai_models_dir);
-                    let more = self.download.as_ref().is_some_and(|d| d.index + 1 < d.queue.len());
-                    if more {
-                        // Start the next leg under a fresh generation, reusing
-                        // the sequence's cancel flag so one Cancel stops it all.
-                        self.download_gen += 1;
-                        let generation = self.download_gen;
-                        let (next, cancel) = {
-                            let dl = self.download.as_mut().expect("checked above");
-                            let next = dl.advance(generation).expect("more leg exists");
-                            (next, dl.cancel.clone())
-                        };
-                        self.spawn_download_worker(next, generation, cancel);
-                    } else {
-                        self.download = None;
-                        self.download_error = None;
-                        // The model can now answer the current buffer.
-                        self.ai_dispatched = None;
-                        self.recompute_detections();
-                    }
+                    self.download = None;
+                    self.download_error = None;
+                    // A finished download can make the selected ask model ready.
+                    self.refresh_model_ready();
                 }
                 Task::none()
             }
@@ -1737,27 +1664,6 @@ impl App {
                 if self.download.as_ref().is_some_and(|d| d.generation == generation) {
                     self.download = None;
                     self.download_error = Some(error);
-                }
-                Task::none()
-            }
-            Message::AiClassified { tab_id, rev, suggestions } => {
-                let dets: Vec<Detection> =
-                    suggestions.iter().filter_map(|s| self.suggestion_to_detection(s)).collect();
-                if !dets.is_empty() {
-                    self.ai_result = Some(AiResult { tab_id, rev, detections: dets });
-                    // Surface it only if the buffer + revision still match.
-                    self.recompute_detections();
-                    // Let the capture harness open the popup on an async AI hit.
-                    if self.popup_boot && self.popup.is_none() && self.detections_from_ai {
-                        self.open_popup_for(0);
-                    }
-                }
-                Task::none()
-            }
-            Message::AiFailed(err) => {
-                if !self.ai_warned {
-                    self.ai_warned = true;
-                    eprintln!("tentakit: AI classify failed: {err}");
                 }
                 Task::none()
             }
@@ -2073,33 +1979,15 @@ impl App {
 
     fn recompute_detections(&mut self) {
         // A non-empty selection narrows detection (and every downstream run) to
-        // just that text; otherwise the whole buffer is the subject.
+        // just that text; otherwise the whole buffer is the subject. Detection is
+        // heuristics-only: nothing matched means no suggestion.
         let (text, on_selection) = match self.selection_text() {
             Some(sel) => (sel, true),
             None => (self.tabs[self.active].content.text(), false),
         };
         self.detect_on_selection = on_selection;
-        let heuristic =
+        self.detections =
             if text.trim().is_empty() { Vec::new() } else { detect(&Input::text(text)) };
-        if !heuristic.is_empty() {
-            self.detections = heuristic;
-            self.detections_from_ai = false;
-            return;
-        }
-        // Heuristics found nothing. Show a sticky AI result for this exact
-        // buffer revision if we have one, else ask the provider (when enabled).
-        let key = (self.active_tab().id, self.active_tab().rev);
-        match self.ai_result.as_ref().filter(|a| (a.tab_id, a.rev) == key) {
-            Some(ai) => {
-                self.detections = ai.detections.clone();
-                self.detections_from_ai = true;
-            }
-            None => {
-                self.detections = Vec::new();
-                self.detections_from_ai = false;
-                self.maybe_classify();
-            }
-        }
     }
 
     /// Resolve the enabled provider from config, or `None` when AI is off (or the
@@ -2108,9 +1996,8 @@ impl App {
     fn provider_config(&self) -> Option<ProviderConfig> {
         match self.config.ai.provider {
             AiProvider::Off => None,
-            // The classifier (0.5B) must be present for the built-in provider to
-            // work at all; `ask` then uses the selected model, falling back to
-            // the 0.5B inside the runner when the selection isn't downloaded.
+            // The selected ask model's files must be present for the built-in
+            // provider to run; `model_ready` tracks exactly that.
             AiProvider::Builtin => self.model_ready.then(|| ProviderConfig::BuiltinAsk {
                 models_dir: self.ai_models_dir.clone(),
                 ask_model_id: self.config.ai.builtin_ask_model.clone(),
@@ -2136,100 +2023,33 @@ impl App {
         }
     }
 
-    /// Classify the effective input on a background thread when AI is enabled and
-    /// the input is worth asking about. At most one dispatch per (tab, revision);
-    /// the result arrives as [`Message::AiClassified`] and is staleness-checked.
-    fn maybe_classify(&mut self) {
-        // Skip-classify guard: the built-in provider can only classify with its
-        // 0.5B on disk. When it is missing (e.g. only an ask model was
-        // downloaded), don't even spawn the worker — an expected missing-
-        // classifier state should be silent, not a once-per-boot stderr line
-        // from a classify that would only fail with ModelMissing.
-        if !provider_classifies(&self.config.ai, self.model_ready) {
-            return;
-        }
-        let Some(cfg) = self.provider_config() else { return };
-        let key = (self.active_tab().id, self.active_tab().rev);
-        if self.ai_dispatched == Some(key) {
-            return;
-        }
-        let text = self.input_text();
-        if !is_classifiable(&text) {
-            return;
-        }
-        self.ai_dispatched = Some(key);
-
-        // Core decides the candidate list: it drops AI tools and any tool that
-        // opts out of AI (`shell.run`), so the classifier can never route to
-        // something with side effects. Ids/names/descriptions are `&'static`, so
-        // the slice moves into the worker freely.
-        let tools = self.registry.classifier_candidates();
-        let (tab_id, rev) = key;
-        let tx = WORKER_TX.get().cloned();
-        std::thread::spawn(move || {
-            let provider = cfg.build();
-            let message = match provider.classify(&text, &tools) {
-                Ok(suggestions) => Message::AiClassified { tab_id, rev, suggestions },
-                Err(e) => Message::AiFailed(e.to_string()),
-            };
-            if let Some(tx) = tx {
-                let _ = tx.unbounded_send(message);
-            }
-        });
-    }
-
-    /// Turn a provider suggestion into a detection the chip/popup flow can drive.
-    /// Resolving the id against the registry also yields the `&'static` id the
-    /// [`Detection`] wants and drops any tool that isn't in the catalogue.
-    fn suggestion_to_detection(&self, s: &Suggestion) -> Option<Detection> {
-        let tool = self.registry.get(&s.tool_id)?;
-        // Belt-and-braces: an AI-excluded tool (shell.run) never becomes a
-        // suggestion even if a model hallucinates its id back to us.
-        if tool.ai_excluded() {
-            return None;
-        }
-        Some(Detection {
-            label: tool.name().to_string(),
-            action: "Run".to_string(),
-            tool_id: tool.id(),
-            params: Vec::new(),
-            confidence: s.confidence,
-        })
+    /// Recompute whether the currently selected ask model's files are present.
+    /// Called at the points that can change that: a finished download, a removal,
+    /// and selecting a different model.
+    fn refresh_model_ready(&mut self) {
+        self.model_ready =
+            download::is_ready(ModelSpec::by_id(&self.config.ai.builtin_ask_model), &self.ai_models_dir);
     }
 
     /// Kick off a catalogue model's download on a worker thread. Only one
-    /// sequence runs at a time (a click while another is in flight is ignored).
-    ///
-    /// Downloading an ask model auto-includes the 0.5B classifier as the first
-    /// leg when it is missing, so tool suggestions come up the moment the chosen
-    /// ask model does. The classifier on its own — or an ask model whose
-    /// classifier is already present — is a single-leg download.
+    /// download runs at a time (a click while another is in flight is ignored).
     fn start_download(&mut self, spec: &'static ModelSpec) {
         if self.download.is_some() {
             return;
         }
-        let queue = download_queue(spec, download::is_ready(catalog::CLASSIFIER, &self.ai_models_dir));
-
         self.download_gen += 1;
         let generation = self.download_gen;
         let cancel = Arc::new(AtomicBool::new(false));
-        let first = queue[0];
-        self.download = Some(Download {
-            queue,
-            index: 0,
-            received: 0,
-            total: None,
-            cancel: cancel.clone(),
-            generation,
-        });
+        self.download =
+            Some(Download { spec, received: 0, total: None, cancel: cancel.clone(), generation });
         self.download_error = None;
-        self.spawn_download_worker(first, generation, cancel);
+        self.spawn_download_worker(spec, generation, cancel);
     }
 
     /// Spawn the background transfer for one catalogue model. Progress is
     /// throttled to ~250ms and folded into a single climbing byte count across
     /// the model's two files; terminal state comes back as Done/Failed tagged
-    /// with `generation`, which the update path uses to fence a superseded leg.
+    /// with `generation`, which the update path uses to fence a superseded run.
     fn spawn_download_worker(
         &self,
         spec: &'static ModelSpec,
@@ -2292,13 +2112,12 @@ impl App {
         });
     }
 
-    /// Delete a catalogue model's files (both the per-model directory and, for
-    /// the 0.5B, the legacy flat layout) and refresh readiness.
+    /// Delete a catalogue model's files and refresh readiness.
     fn remove_model(&mut self, spec: &ModelSpec) {
         if let Err(e) = download::remove(spec, &self.ai_models_dir) {
             eprintln!("tentakit: could not remove {}: {e}", spec.id);
         }
-        self.model_ready = Builtin::is_ready(&self.ai_models_dir);
+        self.refresh_model_ready();
         self.download_error = None;
     }
 
@@ -2578,16 +2397,14 @@ impl App {
         });
     }
 
-    /// Whether the selected provider can drive the agentic loop: any endpoint
-    /// (OpenAI or Anthropic), or a built-in provider whose ask model is a Coder
-    /// (`Role::Ask`) model. The bundled 0.5B (`Role::Classify`) can't tool-call
-    /// reliably, so it stays on the plain ask path.
+    /// Whether the selected provider can drive the agentic loop. Every provider
+    /// can now: the endpoints tool-call natively, and the built-in Coder models
+    /// use Qwen's prompted function-calling protocol.
     fn agent_capable(&self, cfg: &ProviderConfig) -> bool {
         match cfg {
-            ProviderConfig::Remote { .. } | ProviderConfig::Anthropic { .. } => true,
-            ProviderConfig::BuiltinAsk { ask_model_id, .. } => {
-                ModelSpec::by_id(ask_model_id).role == catalog::Role::Ask
-            }
+            ProviderConfig::Remote { .. }
+            | ProviderConfig::Anthropic { .. }
+            | ProviderConfig::BuiltinAsk { .. } => true,
         }
     }
 
@@ -2601,7 +2418,7 @@ impl App {
         self.tabs[tab_idx].history.record_atomic(pre);
         for edit in staged {
             match edit {
-                StagedEdit::Replace(text) => self.replace_in(tab_idx, None, text),
+                StagedEdit::Replace(text) => self.replace_in(tab_idx, text),
                 StagedEdit::Insert(text) => self.insert_in(tab_idx, text),
             }
         }
@@ -2710,23 +2527,17 @@ impl App {
         });
     }
 
+    /// Run a catalogue tool from `presets`, landing in the output panel.
     fn run_tool(&mut self, tool_id: &str, presets: &[(&'static str, &'static str)]) {
-        self.run_tool_ai(tool_id, presets, false);
-    }
-
-    /// As [`run_tool`], but `ai_origin` marks the run as coming from an AI
-    /// suggestion, which enables the fragment-extraction fallback. Lands in the
-    /// output panel.
-    fn run_tool_ai(&mut self, tool_id: &str, presets: &[(&'static str, &'static str)], ai_origin: bool) {
-        if let Some(run) = self.build_run_from_presets(tool_id, presets, ai_origin) {
+        if let Some(run) = self.build_run_from_presets(tool_id, presets) {
             self.set_panel_run(run);
         }
     }
 
     /// Run `tool_id` on the effective input with an explicit param set, landing in
     /// the output panel. Used by param re-runs and last-tool re-runs.
-    fn run_with_params_ai(&mut self, tool_id: &str, params: Params, ai_origin: bool) {
-        if let Some(run) = self.build_tool_run(tool_id, params, ai_origin) {
+    fn run_with_params(&mut self, tool_id: &str, params: Params) {
+        if let Some(run) = self.build_tool_run(tool_id, params) {
             self.set_panel_run(run);
         }
     }
@@ -2742,8 +2553,44 @@ impl App {
         if !self.registry.get(&run.tool_id).is_some_and(|tool| tool.live()) {
             return;
         }
-        let (id, params, ai) = (run.tool_id.clone(), run.params.clone(), run.ai_origin);
-        self.run_with_params_ai(&id, params, ai);
+        let (id, params) = (run.tool_id.clone(), run.params.clone());
+        self.run_with_params(&id, params);
+    }
+
+    /// ⌘F: the regex tester doubles as the find surface. Open it in the panel
+    /// — keeping an already-showing regex run's pattern and params — then
+    /// focus the pattern input with its text selected so typing replaces it.
+    fn open_find(&mut self) -> Task<Message> {
+        self.popup = None;
+        self.palette_open = false;
+        let tab = &self.tabs[self.active];
+        let showing = tab.ask.is_none()
+            && tab.output.as_ref().is_some_and(|run| run.tool_id == "regex");
+        if showing {
+            self.screen = ViewKind::Editor;
+        } else {
+            self.run_tool("regex", &[]);
+        }
+        // Focus must land before select-all acts on the focused state.
+        operation::focus(PATTERN_ID).chain(operation::select_all(PATTERN_ID))
+    }
+
+    /// A match section's jump icon: place the caret at `offset` — the editor
+    /// scrolls the cursor into view — and hand focus back so it shows. Inert
+    /// unless the run's offsets index the current buffer (same gate as the
+    /// icon's rendering, re-checked in case the buffer moved underneath).
+    fn jump_to_offset(&mut self, offset: usize) -> Task<Message> {
+        if self.editor_marked_text().is_none() {
+            return Task::none();
+        }
+        let tab = &mut self.tabs[self.active];
+        let text = tab.content.text();
+        let (line, col) = line_col(&text, offset.min(text.len()));
+        tab.content.set_cursor(line, col);
+        // A caret move re-targets detection, same as one made in the editor.
+        self.detect_pending = true;
+        self.last_edit = Instant::now();
+        operation::focus(EDITOR_ID)
     }
 
     /// Merge `presets` over the tool's defaults, then build the run — the shared
@@ -2752,7 +2599,6 @@ impl App {
         &self,
         tool_id: &str,
         presets: &[(&'static str, &'static str)],
-        ai_origin: bool,
     ) -> Option<ToolRun> {
         let tool = self.registry.get(tool_id)?;
         let specs = tool.params();
@@ -2761,42 +2607,23 @@ impl App {
             params.set(*k, *v);
         }
         let params = params.with_defaults(&specs);
-        self.build_tool_run(tool_id, params, ai_origin)
+        self.build_tool_run(tool_id, params)
     }
 
-    /// Build a [`ToolRun`] for `tool_id` on the effective input. For an
-    /// AI-originated run whose whole input fails to parse, retry on the first
-    /// embedded fragment the tool can act on (see [`extract_for_tool`]) so a
-    /// suggestion never dead-ends. Pure: it reads state but stores nothing, so
-    /// the caller decides whether the result is a panel run or a popup run.
-    fn build_tool_run(&self, tool_id: &str, params: Params, ai_origin: bool) -> Option<ToolRun> {
+    /// Build a [`ToolRun`] for `tool_id` on the effective input. Pure: it reads
+    /// state but stores nothing, so the caller decides whether the result is a
+    /// panel run or a popup run.
+    fn build_tool_run(&self, tool_id: &str, params: Params) -> Option<ToolRun> {
         let whole = self.input_text();
         let tool = self.registry.get(tool_id)?;
-        let run_on = |text: &str| {
-            let input =
-                if text.trim().is_empty() { Input::Empty } else { Input::Text(text.to_string()) };
-            tool.run(&input, &params).map_err(|e| e.to_string())
-        };
-        let mut outcome = run_on(&whole);
-        let mut extracted = None;
-        if ai_origin
-            && outcome.is_err()
-            && let Some(fragment) = extract_for_tool(&whole, tool_id)
-        {
-            let retried = run_on(&fragment);
-            if retried.is_ok() {
-                outcome = retried;
-                extracted = Some(fragment);
-            }
-        }
+        let input = if whole.trim().is_empty() { Input::Empty } else { Input::Text(whole) };
+        let outcome = tool.run(&input, &params).map_err(|e| e.to_string());
         Some(ToolRun {
             tool_id: tool_id.to_string(),
             name: tool.name().to_string(),
             specs: tool.params(),
             params,
             outcome,
-            ai_origin,
-            extracted,
             rev: self.tabs[self.active].rev,
         })
     }
@@ -2857,8 +2684,7 @@ impl App {
         let Some(d) = self.detections.get(i) else { return };
         let tool_id = d.tool_id;
         let presets = d.params.clone();
-        let ai_origin = self.detections_from_ai;
-        let Some(run) = self.build_run_from_presets(tool_id, &presets, ai_origin) else { return };
+        let Some(run) = self.build_run_from_presets(tool_id, &presets) else { return };
         self.palette_open = false;
         // Opening un-dismisses: a chord reaches the live detection even while the
         // chip was hidden, and closing the popup then reveals the chip again.
@@ -2931,12 +2757,6 @@ impl App {
         self.popup.as_ref().and_then(|p| self.detections.get(p.detection))
     }
 
-    /// The embedded fragment the popup run fell back to, if any — for the popup
-    /// "on `…`" note.
-    pub(crate) fn run_extracted(&self) -> Option<&str> {
-        self.popup.as_ref().and_then(|p| p.run.extracted.as_deref())
-    }
-
     /// Carries out a popup action on the selected row. Replace/Insert edit the
     /// buffer and dismiss the popup; Copy leaves it up. The trailing panel row
     /// opens the full panel instead.
@@ -2960,7 +2780,7 @@ impl App {
             PopupAction::Replace => {
                 let pre = snapshot_of(&self.tabs[self.active].content);
                 self.tabs[self.active].history.record_atomic(pre);
-                self.replace_with(&value);
+                self.replace_in(self.active, &value);
                 self.finish_popup_edit();
                 Task::none()
             }
@@ -2986,11 +2806,15 @@ impl App {
     }
 
     /// Whether the active tab's panel run can be committed into the editor right
-    /// now — a successful result still matching the buffer. Drives the header
-    /// "Replace" affordance and the ⌘⏎ delegation.
+    /// now — a successful result still matching the buffer, from a tool that
+    /// offers committing at all (`Tool::replaceable`; the regex tester opts
+    /// out). Drives the header "Replace" affordance and the ⌘⏎ delegation.
     pub(crate) fn can_replace_output(&self) -> bool {
         let tab = self.active_tab();
         replace_eligible(tab.output.as_ref(), tab.rev)
+            && tab.output.as_ref().is_some_and(|run| {
+                self.registry.get(&run.tool_id).is_none_or(|tool| tool.replaceable())
+            })
     }
 
     /// The active run's marks when they map onto the editor buffer: the run is
@@ -3010,23 +2834,22 @@ impl App {
 
     /// Commit the panel run's `body` into the editor, mirroring
     /// [`PopupAction::Replace`]'s bookkeeping: an undo snapshot, then the same
-    /// selection / whole-buffer / extracted-fragment replace semantics, then the
-    /// post-edit cleanup [`finish_popup_edit`] does. A no-op unless the run is
-    /// fresh and succeeded. Reads THIS run's fragment (never a popup's), and
-    /// closes the run afterwards so a repeat ⌘⏎ can't re-replace.
+    /// selection / whole-buffer replace, then the post-edit cleanup
+    /// [`finish_popup_edit`] does. A no-op unless the run is fresh and succeeded,
+    /// and closes the run afterwards so a repeat ⌘⏎ can't re-replace.
     fn replace_with_output(&mut self) -> Task<Message> {
-        let tab = &self.tabs[self.active];
-        if !replace_eligible(tab.output.as_ref(), tab.rev) {
+        if !self.can_replace_output() {
             return Task::none();
         }
+        let tab = &self.tabs[self.active];
         // The gate guarantees a present run with an `Ok` outcome.
-        let (value, fragment) = match tab.output.as_ref() {
-            Some(ToolRun { outcome: Ok(out), extracted, .. }) => (out.body.clone(), extracted.clone()),
+        let value = match tab.output.as_ref() {
+            Some(ToolRun { outcome: Ok(out), .. }) => out.body.clone(),
             _ => return Task::none(),
         };
         let pre = snapshot_of(&self.tabs[self.active].content);
         self.tabs[self.active].history.record_atomic(pre);
-        self.replace_in(self.active, fragment.as_deref(), &value);
+        self.replace_in(self.active, &value);
         self.tabs[self.active].output = None;
         self.tabs[self.active].dirty = true;
         self.copied = None;
@@ -3034,47 +2857,15 @@ impl App {
         Task::none()
     }
 
-    /// Replaces with `value`. When the run extracted an embedded fragment, only
-    /// that fragment's first occurrence is swapped (its exact range is selected,
-    /// then pasted), leaving the surrounding prose intact. Otherwise it replaces
-    /// the selection, or the whole buffer when there is none.
-    fn replace_with(&mut self, value: &str) {
-        let fragment = self.popup.as_ref().and_then(|p| p.run.extracted.clone());
-        self.replace_in(self.active, fragment.as_deref(), value);
-    }
-
-    /// Replaces in `tab_idx`'s buffer. When `fragment` is given, only its first
-    /// occurrence is swapped (its exact range is selected, then pasted), leaving
-    /// the surrounding prose intact. Otherwise it replaces the selection, or the
-    /// whole buffer when there is none. The popup path passes the run's extracted
-    /// fragment; the agentic path passes `None`.
-    fn replace_in(&mut self, tab_idx: usize, fragment: Option<&str>, value: &str) {
-        use text_editor::{Action, Cursor, Edit, Position};
+    /// Replaces in `tab_idx`'s buffer: the selection when there is one, else the
+    /// whole buffer.
+    fn replace_in(&mut self, tab_idx: usize, value: &str) {
+        use text_editor::{Action, Edit};
         let content = &mut self.tabs[tab_idx].content;
-        let paste = |content: &mut text_editor::Content| {
-            content.perform(Action::Edit(Edit::Paste(Arc::new(value.to_string()))));
-        };
-
-        if let Some(fragment) = fragment.filter(|f| !f.is_empty()) {
-            let text = content.text();
-            if let Some(start) = text.find(fragment) {
-                let (start_line, start_col) = line_col(&text, start);
-                let (end_line, end_col) = line_col(&text, start + fragment.len());
-                // A cursor with a selection anchor selects the exact byte range;
-                // pasting over it replaces just the fragment.
-                content.move_to(Cursor {
-                    position: Position { line: end_line, column: end_col },
-                    selection: Some(Position { line: start_line, column: start_col }),
-                });
-                paste(content);
-                return;
-            }
-        }
-
         if content.selection().filter(|s| !s.is_empty()).is_none() {
             content.perform(Action::SelectAll);
         }
-        paste(content);
+        content.perform(Action::Edit(Edit::Paste(Arc::new(value.to_string()))));
     }
 
     /// Inserts `value` at the cursor, first collapsing any selection to its end.
@@ -3512,41 +3303,10 @@ impl App {
         &self.config.ai.builtin_ask_model
     }
 
-    /// `(received, total)` bytes while `spec` is the leg currently transferring,
-    /// so the picker draws the progress bar on the right row only.
+    /// `(received, total)` bytes while `spec` is the model currently
+    /// transferring, so the picker draws the progress bar on the right row only.
     pub(crate) fn download_in_flight(&self, spec: &ModelSpec) -> Option<(u64, Option<u64>)> {
-        self.download.as_ref().filter(|d| d.current().id == spec.id).map(|d| (d.received, d.total))
-    }
-
-    /// `(step, total)` for the active download: the 1-based index of the leg
-    /// currently transferring and how many legs the sequence has. `total > 1`
-    /// means an ask-model download that auto-included the classifier, so the
-    /// picker can label the leg ("1/2 Qwen2.5 0.5B — …").
-    pub(crate) fn download_step(&self) -> Option<(usize, usize)> {
-        self.download.as_ref().map(|d| (d.index + 1, d.queue.len()))
-    }
-
-    /// Whether `spec` is queued in the active sequence but not the leg currently
-    /// transferring — the picker shows a muted "Queued" state for it instead of a
-    /// second, misleading Download button.
-    pub(crate) fn download_queued(&self, spec: &ModelSpec) -> bool {
-        self.download
-            .as_ref()
-            .is_some_and(|d| d.current().id != spec.id && d.queue.iter().any(|s| s.id == spec.id))
-    }
-
-    /// Whether the 0.5B classifier is present. This gates tool suggestions (and,
-    /// today, the whole built-in provider); the settings notice reads it.
-    pub(crate) fn classifier_ready(&self) -> bool {
-        self.model_ready
-    }
-
-    /// Whether the classifier is on its way (transferring now or queued behind
-    /// another leg), so the "suggestions inactive" notice can stand down while
-    /// the download that fixes it is in flight.
-    pub(crate) fn classifier_downloading(&self) -> bool {
-        self.download_in_flight(catalog::CLASSIFIER).is_some()
-            || self.download_queued(catalog::CLASSIFIER)
+        self.download.as_ref().filter(|d| d.spec.id == spec.id).map(|d| (d.received, d.total))
     }
 
     /// The last download failure, for the picker's error line.
@@ -3649,34 +3409,6 @@ fn native_key_binding(
     Binding::from_key_press(kp)
 }
 
-/// The legs of a download started for `spec`: the 0.5B classifier first when it
-/// is missing and `spec` is an ask model (so tool suggestions come up alongside
-/// the chosen ask model), then `spec` itself. A classifier download, or an ask
-/// model whose classifier is already present, is a single leg.
-fn download_queue(spec: &'static ModelSpec, classifier_ready: bool) -> Vec<&'static ModelSpec> {
-    let mut queue = Vec::new();
-    if spec.id != catalog::CLASSIFIER.id && !classifier_ready {
-        queue.push(catalog::CLASSIFIER);
-    }
-    queue.push(spec);
-    queue
-}
-
-/// Whether the selected provider is configured enough to classify — the
-/// skip-classify guard, extracted so it is unit-testable without an [`App`].
-/// Built-in needs its 0.5B classifier on disk; OpenAI needs a model name;
-/// Anthropic needs a key; Off never classifies. Kept in step with
-/// [`App::provider_config`]'s Some-ness for the classify path: a `false` here
-/// means `maybe_classify` spawns no worker.
-fn provider_classifies(ai: &crate::config::AiConfig, classifier_ready: bool) -> bool {
-    match ai.provider {
-        AiProvider::Off => false,
-        AiProvider::Builtin => classifier_ready,
-        AiProvider::OpenAi => !ai.openai_model.trim().is_empty(),
-        AiProvider::Anthropic => !ai.anthropic_api_key.trim().is_empty(),
-    }
-}
-
 /// The panel-header label for a provider kind.
 fn provider_label(kind: ProviderKind) -> &'static str {
     match kind {
@@ -3710,6 +3442,8 @@ fn ends_rename(message: &Message) -> bool {
             | Message::RunDetection(_)
             | Message::RunPrimary
             | Message::RunTool(_)
+            | Message::OpenFind
+            | Message::JumpToOffset(_)
             | Message::OpenPopup(_)
             | Message::TogglePalette
             | Message::FocusEditor
@@ -3781,15 +3515,6 @@ fn line_col(text: &str, byte_off: usize) -> (usize, usize) {
     let line = before.bytes().filter(|&b| b == b'\n').count();
     let col = byte_off - before.rfind('\n').map_or(0, |i| i + 1);
     (line, col)
-}
-
-/// Whether input is worth sending to the classifier: past the trivial-length
-/// floor and carrying at least one real (alphanumeric) character, so pure
-/// punctuation or a stray token doesn't spin up the model. Mid-typing is already
-/// filtered by the 250ms detection debounce upstream.
-fn is_classifiable(text: &str) -> bool {
-    let t = text.trim();
-    t.chars().count() > 8 && t.chars().any(|c| c.is_alphanumeric())
 }
 
 /// The ask-mode entry/exit transition for a palette input edit. Given the
@@ -3987,8 +3712,6 @@ mod tests {
             specs: Vec::new(),
             params: Params::new(),
             outcome: Err("unused".to_string()),
-            ai_origin: false,
-            extracted: None,
             rev: 0,
         }
     }
@@ -4029,8 +3752,6 @@ mod tests {
             specs: Vec::new(),
             params: Params::new(),
             outcome: Ok(Output::mono("committed")),
-            ai_origin: false,
-            extracted: None,
             rev,
         }
     }
@@ -4109,100 +3830,4 @@ mod tests {
         assert!(matches!(slot, Some(AskRun { state: AskState::Done(ref a), .. }) if a == "first"));
     }
 
-    use super::{Download, download_queue, provider_classifies};
-    use crate::config::AiProvider;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use tentakit_core::ai::{ModelSpec, catalog};
-
-    #[test]
-    fn classifier_download_is_a_single_leg() {
-        // Downloading the classifier never queues it twice, present or not.
-        assert_eq!(leg_ids(&download_queue(catalog::CLASSIFIER, false)), vec![catalog::CLASSIFIER.id]);
-        assert_eq!(download_queue(catalog::CLASSIFIER, true).len(), 1);
-    }
-
-    #[test]
-    fn ask_model_auto_includes_the_missing_classifier_first() {
-        let q = download_queue(&catalog::QWEN2_5_CODER_3B_INSTRUCT, false);
-        assert_eq!(
-            leg_ids(&q),
-            vec![catalog::CLASSIFIER.id, catalog::QWEN2_5_CODER_3B_INSTRUCT.id],
-            "the 0.5B leads so suggestions come up with the chosen ask model"
-        );
-    }
-
-    #[test]
-    fn ask_model_is_a_single_leg_when_classifier_present() {
-        let q = download_queue(&catalog::QWEN2_5_CODER_7B_INSTRUCT, true);
-        assert_eq!(leg_ids(&q), vec![catalog::QWEN2_5_CODER_7B_INSTRUCT.id]);
-    }
-
-    fn leg_ids(q: &[&'static ModelSpec]) -> Vec<&'static str> {
-        q.iter().map(|s| s.id).collect()
-    }
-
-    fn seq(queue: Vec<&'static ModelSpec>) -> Download {
-        Download {
-            queue,
-            index: 0,
-            received: 10,
-            total: Some(100),
-            cancel: Arc::new(AtomicBool::new(false)),
-            generation: 1,
-        }
-    }
-
-    #[test]
-    fn advance_walks_the_queue_resetting_counters_then_stops() {
-        let mut dl = seq(vec![catalog::CLASSIFIER, &catalog::QWEN2_5_CODER_3B_INSTRUCT]);
-        assert_eq!(dl.current().id, catalog::CLASSIFIER.id);
-        let next = dl.advance(7).expect("a second leg to run");
-        assert_eq!(next.id, catalog::QWEN2_5_CODER_3B_INSTRUCT.id);
-        assert_eq!(dl.index, 1);
-        assert_eq!((dl.received, dl.total), (0, None), "each leg's counter starts fresh");
-        assert_eq!(dl.generation, 7, "the new leg adopts its own generation");
-        assert!(dl.advance(8).is_none(), "the last leg is done — the sequence is complete");
-        assert_eq!(dl.generation, 7, "a no-op advance leaves the generation alone");
-    }
-
-    #[test]
-    fn a_single_leg_sequence_has_nothing_to_advance_to() {
-        let mut dl = seq(vec![catalog::CLASSIFIER]);
-        assert!(dl.advance(2).is_none());
-    }
-
-    #[test]
-    fn skip_classify_guard_gates_each_provider() {
-        use crate::config::AiConfig;
-        let ai = |f: fn(&mut AiConfig)| {
-            let mut ai = AiConfig::default();
-            f(&mut ai);
-            ai
-        };
-        // Built-in dispatches a classify only with the 0.5B on disk — the guard
-        // that keeps a classifier-less state silent rather than erroring.
-        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::Builtin), false));
-        assert!(provider_classifies(&ai(|a| a.provider = AiProvider::Builtin), true));
-        // OpenAI is gated on a model name, independent of the classifier.
-        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::OpenAi), false));
-        assert!(provider_classifies(
-            &ai(|a| {
-                a.provider = AiProvider::OpenAi;
-                a.openai_model = "llama3.2".into();
-            }),
-            false
-        ));
-        // Anthropic is gated on a key (its model has a real default).
-        assert!(!provider_classifies(&ai(|a| a.provider = AiProvider::Anthropic), true));
-        assert!(provider_classifies(
-            &ai(|a| {
-                a.provider = AiProvider::Anthropic;
-                a.anthropic_api_key = "sk-ant".into();
-            }),
-            false
-        ));
-        // Off never classifies.
-        assert!(!provider_classifies(&ai(|a| a.openai_model = "llama3.2".into()), true));
-    }
 }

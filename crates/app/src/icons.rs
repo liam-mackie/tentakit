@@ -32,6 +32,7 @@ pub const CIRCLE: char = '\u{e076}'; // unselected ask-model radio
 pub const CIRCLE_DOT: char = '\u{e345}'; // selected ask-model radio
 pub const ZAP: char = '\u{e1b4}';
 pub const TERMINAL: char = '\u{e181}';
+pub const LOCATE: char = '\u{e1da}'; // jump to a match's line in the editor
 
 // Per-category palette glyphs.
 pub const ARROW_LEFT_RIGHT: char = '\u{e24a}'; // Encode / Decode

@@ -392,6 +392,7 @@ pub enum Action {
     NextTab,
     PrevTab,
     CopyOutput,
+    Find,
     Settings,
     Save,
     SaveAs,
@@ -402,7 +403,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the stable resolution order (also the settings row order).
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 17] = [
         Action::Palette,
         Action::Primary,
         Action::Chip1,
@@ -413,6 +414,7 @@ impl Action {
         Action::NextTab,
         Action::PrevTab,
         Action::CopyOutput,
+        Action::Find,
         Action::Settings,
         Action::Save,
         Action::SaveAs,
@@ -434,6 +436,7 @@ impl Action {
             Action::NextTab => "next_tab",
             Action::PrevTab => "prev_tab",
             Action::CopyOutput => "copy_output",
+            Action::Find => "find",
             Action::Settings => "settings",
             Action::Save => "save",
             Action::SaveAs => "save_as",
@@ -461,6 +464,7 @@ impl Action {
             Action::NextTab => "Next tab",
             Action::PrevTab => "Previous tab",
             Action::CopyOutput => "Copy output",
+            Action::Find => "Find (regex tester)",
             Action::Settings => "Open settings",
             Action::Save => "Save",
             Action::SaveAs => "Save as",
@@ -486,6 +490,7 @@ impl Action {
             Action::NextTab => &["ctrl+tab", "cmd+shift+]"],
             Action::PrevTab => &["ctrl+shift+tab", "cmd+shift+["],
             Action::CopyOutput => &["cmd+shift+c"],
+            Action::Find => &["cmd+f"],
             Action::Settings => &["cmd+,"],
             Action::Save => &["cmd+s"],
             Action::SaveAs => &["cmd+shift+s"],

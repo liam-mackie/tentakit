@@ -1,8 +1,8 @@
-//! AI providers. Heuristics (see `detect`) run first; AI handles the fuzzy
-//! cases and the free-form "ask about this" flow. One trait, swappable backends:
-//! a fully local `Builtin` runner (a small model bundled at the user's request),
-//! an `OpenAi`-compatible chat-completions server (covering LM Studio, oMLX,
-//! vLLM, and hosted OpenAI), and the native `Anthropic` Messages API.
+//! AI providers. Heuristics (see `detect`) run first; AI powers the free-form
+//! "ask about this" flow. One trait, swappable backends: a fully local
+//! `Builtin` runner (a Coder model the user downloads), an `OpenAi`-compatible
+//! chat-completions server (covering LM Studio, oMLX, vLLM, and hosted OpenAI),
+//! and the native `Anthropic` Messages API.
 
 pub mod catalog;
 pub mod download;
@@ -14,7 +14,7 @@ mod remote;
 
 pub use anthropic::Anthropic;
 pub use builtin::Builtin;
-pub use catalog::{ModelSpec, Role};
+pub use catalog::ModelSpec;
 pub use context::{build_ask, now, AskMode, AskRequest};
 pub use remote::Remote;
 
@@ -128,15 +128,6 @@ pub trait Provider: Send + Sync {
     /// is what to answer; `system` rides in a real system turn.
     fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError>;
 
-    /// Rank the most likely tool for `input` against the given catalogue.
-    /// `tools` is `(id, name, one-line description)`. `Builtin` uses its
-    /// loaded model directly.
-    fn classify(
-        &self,
-        input: &str,
-        tools: &[(&str, &str, &str)],
-    ) -> Result<Vec<Suggestion>, AiError>;
-
     /// Answer `question` while allowed to call `tools`, driving a multi-round
     /// loop: the model requests a tool, `exec` runs it, the result feeds back,
     /// repeat up to `max_steps`, then a final answer. `exec` is the caller's
@@ -184,7 +175,7 @@ pub enum ProviderKind {
 pub enum ProviderConfig {
     /// Built-in provider with an explicitly selected ask model. `ask_model_id`
     /// is a catalogue id (see [`ModelSpec::by_id`]); an unknown id degrades to
-    /// the default. Classification always uses the 0.5B regardless.
+    /// the default.
     BuiltinAsk { models_dir: PathBuf, ask_model_id: String },
     Remote { base_url: String, model: String, api_key: Option<String> },
     Anthropic { base_url: String, model: String, api_key: String },
@@ -215,84 +206,6 @@ impl ProviderConfig {
     }
 }
 
-/// An AI-proposed action. Mirrors the useful fields of `detect::Detection` so
-/// the app can merge AI hits into the same suggestion list the heuristics feed.
-/// `tool_id` is a catalogue id the caller resolves against the registry.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Suggestion {
-    pub tool_id: String,
-    pub confidence: f32,
-    pub label: String,
-}
-
-/// Confidence assigned to a built-in/AI pick. Below the strong heuristic scores
-/// (JWT 0.95, JSON 0.90) so a confident heuristic still wins, above the weak
-/// ones so AI can surface something when heuristics find nothing solid.
-pub const AI_CONFIDENCE: f32 = 0.5;
-
-/// The label shown next to an AI suggestion in the UI.
-pub const AI_LABEL: &str = "AI suggestion";
-
-/// Longest input we send to the router. Enough context to classify; short
-/// enough to keep the prompt (and latency) small.
-const MAX_INPUT_CHARS: usize = 800;
-
-/// Build the router prompt: system role, the tool catalogue, the (truncated)
-/// input, and a terse instruction. Pure and deterministic so it is unit-tested
-/// without a model.
-pub(crate) fn build_classify_prompt(input: &str, tools: &[(&str, &str, &str)]) -> String {
-    // Order matters for a tiny model: the tool list comes first, the text sits
-    // just above the question so it stays freshest in context, and the answer
-    // cue is last and terse.
-    let mut p = String::new();
-    p.push_str(
-        "You are a router for a developer toolkit. Choose the one tool whose job \
-         best matches the text below, or answer none.\n\n",
-    );
-    p.push_str("Tools:\n");
-    for (id, _name, description) in tools {
-        p.push_str("- ");
-        p.push_str(id);
-        p.push_str(" — ");
-        p.push_str(description);
-        p.push('\n');
-    }
-
-    let (clipped, truncated) = clip(input, MAX_INPUT_CHARS);
-    p.push_str("\nText:\n");
-    p.push_str(clipped);
-    if truncated {
-        p.push_str("\n[input truncated]");
-    }
-
-    p.push_str("\n\nAnswer with only the single best tool id from the list above, or none:");
-    p
-}
-
-/// Scan model output for a known tool id (first occurrence wins). Lenient by
-/// design: the model may echo prose around the id. "none" or no match yields an
-/// empty vec.
-pub(crate) fn parse_suggestion(output: &str, tools: &[(&str, &str, &str)]) -> Vec<Suggestion> {
-    let hay = output.to_lowercase();
-    let mut best: Option<(usize, &str)> = None;
-    for (id, _name, _description) in tools {
-        let needle = id.to_lowercase();
-        if let Some(pos) = hay.find(&needle)
-            && best.is_none_or(|(prev, _)| pos < prev)
-        {
-            best = Some((pos, id));
-        }
-    }
-    match best {
-        Some((_, id)) => vec![Suggestion {
-            tool_id: id.to_string(),
-            confidence: AI_CONFIDENCE,
-            label: AI_LABEL.to_string(),
-        }],
-        None => Vec::new(),
-    }
-}
-
 /// Truncate `s` to at most `max` chars, returning the slice and whether it was cut.
 fn clip(s: &str, max: usize) -> (&str, bool) {
     match s.char_indices().nth(max) {
@@ -314,78 +227,6 @@ pub(crate) fn ask_user_turn(context: &str, question: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TOOLS: &[(&str, &str, &str)] = &[
-        ("base64", "Base64", "encode or decode base64"),
-        ("json.format", "JSON Format", "pretty-print or validate JSON"),
-        ("jwt.decode", "JWT Decode", "decode a JSON Web Token"),
-        ("case.convert", "Case Convert", "change text case"),
-    ];
-
-    #[test]
-    fn prompt_lists_every_tool_id() {
-        let p = build_classify_prompt("hello", TOOLS);
-        for (id, _, _) in TOOLS {
-            assert!(p.contains(id), "prompt should mention {id}");
-        }
-        assert!(p.contains("hello"));
-        assert!(p.to_lowercase().contains("none"));
-    }
-
-    #[test]
-    fn prompt_truncates_long_input_with_note() {
-        let long = "x".repeat(MAX_INPUT_CHARS + 50);
-        let p = build_classify_prompt(&long, TOOLS);
-        assert!(p.contains("[input truncated]"));
-        // The full oversized input must not be embedded verbatim.
-        assert!(!p.contains(&long));
-    }
-
-    #[test]
-    fn prompt_keeps_short_input_whole() {
-        let p = build_classify_prompt("short", TOOLS);
-        assert!(!p.contains("[input truncated]"));
-    }
-
-    #[test]
-    fn parse_exact_id() {
-        let s = parse_suggestion("base64", TOOLS);
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].tool_id, "base64");
-        assert_eq!(s[0].label, AI_LABEL);
-        assert!((s[0].confidence - AI_CONFIDENCE).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn parse_id_embedded_in_prose() {
-        let s = parse_suggestion("I think the best tool is jwt.decode here.", TOOLS);
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].tool_id, "jwt.decode");
-    }
-
-    #[test]
-    fn parse_first_match_wins() {
-        // Two ids present; the earlier one in the text is chosen.
-        let s = parse_suggestion("json.format then maybe base64", TOOLS);
-        assert_eq!(s[0].tool_id, "json.format");
-    }
-
-    #[test]
-    fn parse_none_is_empty() {
-        assert!(parse_suggestion("none", TOOLS).is_empty());
-        assert!(parse_suggestion("None of these apply.", TOOLS).is_empty());
-    }
-
-    #[test]
-    fn parse_unknown_is_empty() {
-        assert!(parse_suggestion("regex.tester", TOOLS).is_empty());
-    }
-
-    #[test]
-    fn parse_is_case_insensitive() {
-        let s = parse_suggestion("BASE64", TOOLS);
-        assert_eq!(s[0].tool_id, "base64");
-    }
 
     #[test]
     fn provider_kind_default_is_builtin() {

@@ -1,11 +1,11 @@
 //! Runs the input as a shell command and captures its output.
 //!
-//! Unlike every other tool this one has real side effects, so it is deliberately
-//! fenced off from the AI paths (`ai_excluded`) and carries no detector — it is
-//! reachable only where the user types it by name (the palette and the CLI). The
-//! command runs under the user's shell from the home directory, with stdout and
-//! stderr captured on reader threads so a chatty command can't dead-lock on a
-//! full pipe, and a wait-with-deadline loop kills it once the timeout elapses.
+//! Unlike every other tool this one has real side effects, so it carries no
+//! detector — it is reachable only where the user types it by name (the palette
+//! and the CLI). The command runs under the user's shell from the home
+//! directory, with stdout and stderr captured on reader threads so a chatty
+//! command can't dead-lock on a full pipe, and a wait-with-deadline loop kills
+//! it once the timeout elapses.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -38,9 +38,6 @@ impl Tool for ShellRun {
     }
     fn keywords(&self) -> &'static [&'static str] {
         &["shell", "run", "command", "exec", "sh", "bash", "terminal", "cmd"]
-    }
-    fn ai_excluded(&self) -> bool {
-        true
     }
     fn params(&self) -> Vec<ParamSpec> {
         vec![ParamSpec::text("timeout", "Timeout (s)", "10")]

@@ -126,16 +126,14 @@ fn run_tool(id: &str, input: Option<String>, params: Vec<(String, String)>) -> a
 }
 
 fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
-    use tentakit_core::ai::{AgentEvent, Builtin, ModelSpec, ProviderConfig, Role};
+    use tentakit_core::ai::{AgentEvent, ModelSpec, ProviderConfig, download};
 
     use crate::config::{self, AiProvider, Config};
 
     let config = Config::load();
     let input = read_stdin();
 
-    // `agentic` mirrors the UI's gating: endpoints always tool-call; the
-    // built-in only when the selected ask model is a Coder (`Role::Ask`) model.
-    let (provider, agentic) = match config.ai.provider {
+    let provider = match config.ai.provider {
         AiProvider::Off => anyhow::bail!(
             "AI is off. Turn it on in Settings (⌘,) → AI, or set `provider` under \
              `[ai]` in config.toml to \"builtin\", \"openai\", or \"anthropic\"."
@@ -144,20 +142,19 @@ fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
             let dir = config::data_dir()
                 .map(|d| d.join("models"))
                 .ok_or_else(|| anyhow::anyhow!("could not resolve the data directory"))?;
-            if !Builtin::is_ready(&dir) {
-                anyhow::bail!(
-                    "the built-in model isn't downloaded. Open Settings (⌘,) → AI → \
-                     Built-in and download it, then try again."
-                );
-            }
-            // The selected ask model, or a --model override; an unknown or
-            // not-downloaded id degrades to the 0.5B inside the runner.
+            // The selected ask model, or a --model override; an unknown id
+            // degrades to the default catalogue model.
             let ask_model_id = model_override
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| config.ai.builtin_ask_model.clone());
-            let agentic = ModelSpec::by_id(&ask_model_id).role == Role::Ask;
-            (ProviderConfig::BuiltinAsk { models_dir: dir, ask_model_id }.build(), agentic)
+            if !download::is_ready(ModelSpec::by_id(&ask_model_id), &dir) {
+                anyhow::bail!(
+                    "the selected model isn't downloaded — open Settings (⌘,) → AI \
+                     and download it, then try again."
+                );
+            }
+            ProviderConfig::BuiltinAsk { models_dir: dir, ask_model_id }.build()
         }
         AiProvider::OpenAi => {
             let model = model_override
@@ -177,62 +174,61 @@ fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
                 let k = config.ai.openai_api_key.trim();
                 (!k.is_empty()).then(|| k.to_string())
             };
-            let cfg = ProviderConfig::Remote {
+            ProviderConfig::Remote {
                 base_url: config.ai.openai_endpoint.clone(),
                 model,
                 api_key,
-            };
-            (cfg.build(), true)
+            }
+            .build()
         }
         AiProvider::Anthropic => {
             let model = model_override
                 .map(|m| m.trim().to_string())
                 .filter(|m| !m.is_empty())
                 .unwrap_or_else(|| config.ai.anthropic_model.clone());
-            let cfg = ProviderConfig::Anthropic {
+            ProviderConfig::Anthropic {
                 base_url: config.ai.anthropic_endpoint.clone(),
                 model,
                 api_key: config.ai.anthropic_api_key.clone(),
-            };
-            (cfg.build(), true)
+            }
+            .build()
         }
     };
 
-    // Enrich the ask with guidance and grounding facts (the current time, and —
-    // on the plain path — pre-computed tool output and the tool list) so the
-    // model answers from ground truth rather than guessing. The question rides
-    // separately from that context.
+    // Enrich the ask with guidance and grounding facts (the current time, the
+    // tool list) so the model answers from ground truth rather than guessing.
+    // The question rides separately from that context. Every provider tool-calls,
+    // so the ask always runs the agentic loop.
     let registry = Registry::with_builtins();
-    let mode =
-        if agentic { tentakit_core::ai::AskMode::Agentic } else { tentakit_core::ai::AskMode::Plain };
-    let request = tentakit_core::ai::build_ask(&input, &registry, tentakit_core::ai::now(), mode);
-    let answer = if agentic {
-        // Agentic run: the web tools only — the CLI has no buffer to edit, so
-        // the editor actions are withheld and any staged edit is impossible.
-        let mut tools = crate::agent::tool_defs(&registry);
-        tools.retain(|t| !t.name.starts_with("editor."));
-        let mut staged = Vec::new();
-        let mut exec = |call: &tentakit_core::ai::ToolCall| {
-            crate::agent::exec_tool_call(&registry, &input, &config.ai, call, &mut staged)
-        };
-        // Narrate tool use on stderr so a piped stdout stays clean.
-        let mut events = |event: AgentEvent| {
-            if let AgentEvent::ToolCall { name, args } = event {
-                eprintln!("· {name} {args}");
-            }
-        };
-        provider.ask_agentic(
-            &request.system,
-            &prompt,
-            &request.context,
-            &tools,
-            &mut exec,
-            &mut events,
-            config.ai.agent_max_steps,
-        )?
-    } else {
-        provider.ask_with(&request.system, &prompt, &request.context)?
+    let request = tentakit_core::ai::build_ask(
+        &input,
+        &registry,
+        tentakit_core::ai::now(),
+        tentakit_core::ai::AskMode::Agentic,
+    );
+    // The web tools only — the CLI has no buffer to edit, so the editor actions
+    // are withheld and any staged edit is impossible.
+    let mut tools = crate::agent::tool_defs(&registry);
+    tools.retain(|t| !t.name.starts_with("editor."));
+    let mut staged = Vec::new();
+    let mut exec = |call: &tentakit_core::ai::ToolCall| {
+        crate::agent::exec_tool_call(&registry, &input, &config.ai, call, &mut staged)
     };
+    // Narrate tool use on stderr so a piped stdout stays clean.
+    let mut events = |event: AgentEvent| {
+        if let AgentEvent::ToolCall { name, args } = event {
+            eprintln!("· {name} {args}");
+        }
+    };
+    let answer = provider.ask_agentic(
+        &request.system,
+        &prompt,
+        &request.context,
+        &tools,
+        &mut exec,
+        &mut events,
+        config.ai.agent_max_steps,
+    )?;
     emit(answer);
     Ok(())
 }

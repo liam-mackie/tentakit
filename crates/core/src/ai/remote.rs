@@ -4,18 +4,16 @@
 //! points it at a base URL, names a model, and optionally supplies a key.
 
 use super::{
-    AgentEvent, AiError, PingError, PingReport, Provider, Suggestion, ToolCall, ToolCallResult,
-    ToolDef,
+    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// Free-form replies get room; classification only needs a tool id. The
-/// agentic loop gets the most: a single `editor.replace` call can carry a
-/// whole document in its arguments, and a truncated call is a garbled call.
+/// Free-form replies get room. The agentic loop gets the most: a single
+/// `editor.replace` call can carry a whole document in its arguments, and a
+/// truncated call is a garbled call.
 const MAX_ASK_TOKENS: usize = 1024;
 const MAX_AGENT_TOKENS: usize = 4096;
-const MAX_CLASSIFY_TOKENS: usize = 24;
 /// A ping only proves the endpoint answers; it never needs real output.
 const PING_MAX_TOKENS: usize = 8;
 
@@ -137,16 +135,6 @@ impl Provider for Remote {
             vec![Message::system(system), Message::user(user)]
         };
         self.chat(messages, MAX_ASK_TOKENS)
-    }
-
-    fn classify(
-        &self,
-        input: &str,
-        tools: &[(&str, &str, &str)],
-    ) -> Result<Vec<Suggestion>, AiError> {
-        let prompt = super::build_classify_prompt(input, tools);
-        let reply = self.chat(messages_for_ask(&prompt, ""), MAX_CLASSIFY_TOKENS)?;
-        Ok(super::parse_suggestion(&reply, tools))
     }
 
     fn ask_agentic(
@@ -307,8 +295,8 @@ struct ChatRequest<'a> {
     messages: &'a [Message],
     temperature: f32,
     max_tokens: usize,
-    /// The tools the model may call. Omitted entirely for plain `ask`/`classify`
-    /// so those requests stay byte-identical to the pre-tool-calling shape.
+    /// The tools the model may call. Omitted entirely for plain `ask` so those
+    /// requests stay byte-identical to the pre-tool-calling shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<&'a [ToolSpec]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -425,16 +413,6 @@ struct ResponseFunction {
     arguments: String,
 }
 
-/// The instruction rides as the system turn; the content (if any) as the user
-/// turn. An empty input collapses to a single user turn carrying the prompt.
-fn messages_for_ask(prompt: &str, input: &str) -> Vec<Message> {
-    if input.trim().is_empty() {
-        vec![Message::user(prompt)]
-    } else {
-        vec![Message::system(prompt), Message::user(input)]
-    }
-}
-
 /// Pull `choices[0].message.content` from a chat-completions response. A response
 /// with no textual content (e.g. a pure tool-call turn) yields an empty string.
 fn parse_content(raw: &str) -> Result<String, AiError> {
@@ -506,25 +484,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ask_messages_split_prompt_and_input() {
-        let msgs = messages_for_ask("do the thing", "the content");
-        assert_eq!(msgs.len(), 2);
-        assert_eq!(msgs[0].role, "system");
-        assert_eq!(msgs[0].content.as_deref(), Some("do the thing"));
-        assert_eq!(msgs[1].role, "user");
-        assert_eq!(msgs[1].content.as_deref(), Some("the content"));
-    }
-
-    #[test]
-    fn ask_messages_collapse_when_no_input() {
-        let msgs = messages_for_ask("just ask this", "   ");
-        assert_eq!(msgs.len(), 1);
-        assert_eq!(msgs[0].role, "user");
-    }
-
-    #[test]
     fn request_body_serializes_expected_fields() {
-        let messages = messages_for_ask("hello", "");
+        let messages = vec![Message::user("hello")];
         let body = ChatRequest {
             model: "my-model",
             messages: &messages,
@@ -546,7 +507,7 @@ mod tests {
 
     #[test]
     fn request_body_includes_tools_when_present() {
-        let messages = messages_for_ask("hello", "");
+        let messages = vec![Message::user("hello")];
         let specs = vec![ToolSpec {
             kind: "function",
             function: ToolFunction {

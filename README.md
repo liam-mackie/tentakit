@@ -117,8 +117,8 @@ Parameters are passed as `-p key=value` (repeatable). Tool parameters:
 
 `shell.run` runs its input under the user's shell from the home directory,
 captures stdout/stderr and the exit status, and kills the process on timeout.
-It is palette- and CLI-only: it has no auto-detection and is never offered by the
-AI, so it can only run when you name it.
+It is palette- and CLI-only: it has no auto-detection and is never suggested, so
+it can only run when you name it.
 
 ## Keyboard map
 
@@ -139,6 +139,7 @@ running platform's style (`⌘K` on macOS, `Ctrl+K` on Windows/Linux).
 | ⌘S / ⌘⇧S | Save the tab to its file / Save As (choose a file) |
 | Ctrl+Tab, Ctrl+Shift+Tab (also ⌘⇧] / ⌘⇧[) | Next / previous tab |
 | ⌘⇧C | Copy the output |
+| ⌘F | Open the Regex Tester as the find surface, with the pattern input focused and its text selected |
 | ⌘, | Open settings (Esc returns) |
 | Esc | Cancel a tab rename → close palette → close output panel → close settings → hide window |
 | ⌥Space (Ctrl+Alt+Space on Windows) | Summon / hide the window (global) |
@@ -166,9 +167,9 @@ theme = "system"
 [ai]
 # "off" (default), "builtin", "openai", or "anthropic"
 provider = "off"
-# built-in: which catalogue model answers `ask` (see AI below). Classification
-# always uses the 0.5B regardless; an unknown or not-downloaded id falls back to it.
-builtin_ask_model = "qwen2.5-0.5b-instruct"
+# built-in: which catalogue model answers `ask` (see AI below). An unknown or
+# not-downloaded id falls back to the default.
+builtin_ask_model = "qwen2.5-coder-3b-instruct"
 # openai: any OpenAI-compatible server — oMLX, LM Studio, or hosted OpenAI
 openai_endpoint = "http://localhost:11434/v1"
 openai_model = "llama3.2"
@@ -179,10 +180,9 @@ anthropic_model = "claude-opus-4-8"
 anthropic_api_key = ""   # required; sent as x-api-key; stored in plaintext
 
 # Agentic Ask: `?` runs tools whenever the provider can call them — OpenAI and
-# Anthropic natively, the built-in on a downloaded Coder model (the 0.5B can't
-# tool-call and answers plainly). The agent's catalogue is fixed and small:
-# editor.replace / editor.insert to act on the tab, web.search / web.fetch to
-# gather facts.
+# Anthropic natively, the built-in on a downloaded Coder model. The agent's
+# catalogue is fixed and small: editor.replace / editor.insert to act on the tab,
+# web.search / web.fetch to gather facts.
 agent_apply_mode = "propose"        # "propose" (review then Apply) or "auto"
 agent_max_steps = 6                 # tool-call round-trips before it must answer
 web_search_backend = "duckduckgo"   # "duckduckgo" (keyless), "brave", or "tavily"
@@ -203,9 +203,10 @@ summon = "alt+space"   # per-OS default; Windows defaults to ctrl+alt+space
 ```
 
 Actions: `palette`, `primary` (the ⌘⏎ suggestion popup), `chip1`/`chip2`/`chip3`,
-`new_tab`, `close_tab`, `next_tab`, `prev_tab`, `copy_output`, `settings`,
-`save`, `save_as`, `undo`, `redo`, `summon`. If one chord is bound to two
-actions, the earlier one in that list wins; Settings flags the conflict.
+`new_tab`, `close_tab`, `next_tab`, `prev_tab`, `copy_output`, `find` (the ⌘F
+regex tester), `settings`, `save`, `save_as`, `undo`, `redo`, `summon`. If one
+chord is bound to two actions, the earlier one in that list wins; Settings
+flags the conflict.
 
 ## Windows notes
 
@@ -224,32 +225,22 @@ actions, the earlier one in that list wins; Settings flags the conflict.
 
 ## AI (optional)
 
-Detection is heuristic-first and needs no AI. When enabled, a model ranks the
-best tool for fuzzy input the heuristics can't classify, and powers `tentakit ask`:
+Detection is heuristics-only and needs no AI. When enabled, a model powers
+`tentakit ask` and the palette's `?` questions:
 
 - **Built-in** — a fully local model run via candle (Metal on macOS, CPU
   elsewhere), offline after the one-time download from Settings → AI → Built-in.
-  Three models are available, all downloaded into the data directory:
+  Two models are available, downloaded into the data directory:
 
   | Model | Download | RAM | For |
   |---|---|---|---|
-  | Qwen2.5 0.5B Instruct | ~498 MB | ~1 GB | Tool suggestions (always) and the default `ask` |
-  | Qwen2.5 Coder 3B Instruct | ~2.1 GB | ~4 GB | Balanced `ask` — fine on CPU |
+  | Qwen2.5 Coder 3B Instruct | ~2.1 GB | ~4 GB | Balanced `ask` — fine on CPU (default) |
   | Qwen2.5 Coder 7B Instruct | ~4.7 GB | ~8 GB | Best-quality `ask` — Apple Silicon recommended |
 
-  Tool suggestions always use the 0.5B — it's latency-critical, so it's never the
-  choice; free-form `ask` uses the model you select. Because suggestions depend on
-  it, downloading a 3B/7B ask model fetches the 0.5B first when it's missing (one
-  sequential download), so suggestions and your chosen ask model come up together.
-  The **Ask model** picker (Settings → AI → Built-in) only changes which model
-  answers `ask`; select any downloaded one, or set `builtin_ask_model` in
-  `config.toml`. An ask model you haven't downloaded falls back to the 0.5B; if the
-  0.5B itself is missing, Settings shows that suggestions are inactive with a one-click download.
+  The **Ask model** picker (Settings → AI → Built-in) chooses which model answers
+  `ask`; select any downloaded one, or set `builtin_ask_model` in `config.toml`.
+  An ask model you haven't downloaded falls back to the default.
 - **Remote** — any OpenAI-compatible `chat/completions` endpoint.
-
-AI suggestions are marked with an `AI` badge in the popup. When a suggestion
-applies to a value embedded in prose (a timestamp in a sentence, a token in a
-log line), Tentakit extracts and acts on just that value.
 
 To ask a free-form question in the UI, open the palette (⌘K) and start the
 query with `?` — the current tab (or selection) rides along as context and the

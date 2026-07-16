@@ -84,7 +84,7 @@ pub struct AiConfig {
     pub provider: AiProvider,
     /// Which catalogue model answers `ask` under the built-in provider. A
     /// catalogue id (see `ModelSpec::by_id`); an unknown or not-downloaded id
-    /// degrades to the default at run time. Classification always uses the 0.5B.
+    /// degrades to the default at run time.
     #[serde(default = "default_builtin_ask_model")]
     pub builtin_ask_model: String,
     #[serde(default = "default_openai_endpoint")]
@@ -339,13 +339,13 @@ mod tests {
     #[test]
     fn builtin_ask_model_defaults_to_the_bundled_model() {
         // Absent from an on-disk config, it resolves to the catalogue default
-        // (the 0.5B) rather than an empty string, so `ask` always has a model.
+        // rather than an empty string, so `ask` always has a model.
         let dir = scratch("ask-model-default");
         with_config_dir(&dir, || {
             fs::write(dir.join("config.toml"), b"theme = \"dark\"\n[ai]\nprovider = \"builtin\"\n")
                 .unwrap();
             let config = Config::load();
-            assert_eq!(config.ai.builtin_ask_model, "qwen2.5-0.5b-instruct");
+            assert_eq!(config.ai.builtin_ask_model, tentakit_core::ai::catalog::DEFAULT_ASK.id);
         });
     }
 

@@ -3,9 +3,8 @@
 //! download lives in [`super::download`] and the runner in [`super::builtin`].
 //!
 //! Every entry is the same Qwen2 architecture, so one loader
-//! ([`candle_transformers`]'s `quantized_qwen2`) serves them all: the 0.5B for
-//! latency-critical classification, and the Coder models as free-form `ask`
-//! options the user can opt into.
+//! ([`candle_transformers`]'s `quantized_qwen2`) serves them all — the Coder
+//! models offered as free-form `ask` options the user can opt into.
 
 use std::path::{Path, PathBuf};
 
@@ -14,16 +13,6 @@ use std::path::{Path, PathBuf};
 /// need not know which upstream file produced them.
 const MODEL_FILE: &str = "model.gguf";
 const TOKENIZER_FILE: &str = "tokenizer.json";
-
-/// What a model is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// Latency-critical tool routing. The bundled 0.5B fills this and doubles as
-    /// the universal `ask` fallback; classification never uses anything else.
-    Classify,
-    /// Free-form answers. The user may upgrade this to a Coder model.
-    Ask,
-}
 
 /// One fetchable local model: where to download it, how big it is, and a line of
 /// UI copy. `'static` and const-constructed, so the whole catalogue is
@@ -43,22 +32,7 @@ pub struct ModelSpec {
     pub min_ram_bytes: u64,
     /// One line describing the trade-off, shown under the label.
     pub blurb: &'static str,
-    /// What this model is for.
-    pub role: Role,
 }
-
-/// The bundled small model: fast, and the only one classification ever uses.
-pub const QWEN2_5_0_5B_INSTRUCT: ModelSpec = ModelSpec {
-    id: "qwen2.5-0.5b-instruct",
-    label: "Qwen2.5 0.5B Instruct",
-    hf_repo: "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
-    gguf_file: "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-    tokenizer_repo: "Qwen/Qwen2.5-0.5B-Instruct",
-    approx_download_bytes: 498_431_677,
-    min_ram_bytes: 1_073_741_824,
-    blurb: "fast classification",
-    role: Role::Classify,
-};
 
 /// The balanced ask option — runs comfortably on CPU.
 pub const QWEN2_5_CODER_3B_INSTRUCT: ModelSpec = ModelSpec {
@@ -70,7 +44,6 @@ pub const QWEN2_5_CODER_3B_INSTRUCT: ModelSpec = ModelSpec {
     approx_download_bytes: 2_111_964_445,
     min_ram_bytes: 4_294_967_296,
     blurb: "balanced — fine on CPU",
-    role: Role::Ask,
 };
 
 /// The high-quality ask option — best on Apple Silicon (Metal).
@@ -83,20 +56,14 @@ pub const QWEN2_5_CODER_7B_INSTRUCT: ModelSpec = ModelSpec {
     approx_download_bytes: 4_690_105_181,
     min_ram_bytes: 8_589_934_592,
     blurb: "best quality — Apple Silicon recommended",
-    role: Role::Ask,
 };
 
 /// Every model the toolkit can fetch, in picker order.
-pub const CATALOG: &[ModelSpec] =
-    &[QWEN2_5_0_5B_INSTRUCT, QWEN2_5_CODER_3B_INSTRUCT, QWEN2_5_CODER_7B_INSTRUCT];
+pub const CATALOG: &[ModelSpec] = &[QWEN2_5_CODER_3B_INSTRUCT, QWEN2_5_CODER_7B_INSTRUCT];
 
-/// The model classification is pinned to. Latency-critical, so it is never the
-/// caller's choice — the runner enforces this internally.
-pub const CLASSIFIER: &ModelSpec = &QWEN2_5_0_5B_INSTRUCT;
-
-/// The ask model used when none is selected (or a selected one is unknown or not
-/// downloaded): the small bundled model, so `ask` works the moment classify does.
-pub const DEFAULT_ASK: &ModelSpec = &QWEN2_5_0_5B_INSTRUCT;
+/// The ask model used when none is selected (or a selected one is unknown): the
+/// balanced 3B, so `ask` has a sensible default that runs on CPU.
+pub const DEFAULT_ASK: &ModelSpec = &QWEN2_5_CODER_3B_INSTRUCT;
 
 impl ModelSpec {
     /// Look up a spec by its config id. An unknown id falls back to
@@ -121,10 +88,9 @@ impl ModelSpec {
         CATALOG.iter().find(|spec| spec.id == id)
     }
 
-    /// The models offered as `ask` choices: the Coder models, plus the bundled
-    /// 0.5B (always available as the fallback). In picker order.
+    /// The models offered as `ask` choices — the whole catalogue, in picker order.
     pub fn ask_choices() -> impl Iterator<Item = &'static ModelSpec> {
-        CATALOG.iter().filter(|spec| spec.role == Role::Ask || spec.id == DEFAULT_ASK.id)
+        CATALOG.iter()
     }
 
     pub fn dir(&self, base: impl AsRef<Path>) -> PathBuf {
@@ -145,16 +111,6 @@ impl ModelSpec {
 
     pub fn tokenizer_url(&self) -> String {
         format!("https://huggingface.co/{}/resolve/main/tokenizer.json", self.tokenizer_repo)
-    }
-
-    /// The pre-catalogue on-disk location, when this model shipped before the
-    /// per-model layout existed. Only the originally-bundled 0.5B ever lived
-    /// flat in the models dir (`<base>/<gguf_file>` + `<base>/tokenizer.json`);
-    /// everything else has always used its per-model directory. Used as a
-    /// read-only fallback so existing installs are found, never re-downloaded.
-    pub(crate) fn legacy_flat_paths(&self, base: &Path) -> Option<(PathBuf, PathBuf)> {
-        (self.id == CLASSIFIER.id)
-            .then(|| (base.join(self.gguf_file), base.join(TOKENIZER_FILE)))
     }
 }
 
@@ -184,23 +140,14 @@ mod tests {
     }
 
     #[test]
-    fn classifier_is_the_small_model() {
-        assert_eq!(CLASSIFIER.id, "qwen2.5-0.5b-instruct");
-        assert_eq!(CLASSIFIER.role, Role::Classify);
+    fn default_ask_is_the_balanced_coder() {
+        assert_eq!(DEFAULT_ASK.id, "qwen2.5-coder-3b-instruct");
     }
 
     #[test]
-    fn coder_models_are_ask_role() {
-        assert_eq!(QWEN2_5_CODER_3B_INSTRUCT.role, Role::Ask);
-        assert_eq!(QWEN2_5_CODER_7B_INSTRUCT.role, Role::Ask);
-    }
-
-    #[test]
-    fn ask_choices_include_coders_and_the_fallback() {
+    fn ask_choices_are_the_whole_catalogue() {
         let ids: Vec<_> = ModelSpec::ask_choices().map(|s| s.id).collect();
-        assert!(ids.contains(&"qwen2.5-0.5b-instruct"));
-        assert!(ids.contains(&"qwen2.5-coder-3b-instruct"));
-        assert!(ids.contains(&"qwen2.5-coder-7b-instruct"));
+        assert_eq!(ids, vec!["qwen2.5-coder-3b-instruct", "qwen2.5-coder-7b-instruct"]);
     }
 
     #[test]
@@ -227,12 +174,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_the_bundled_model_has_a_legacy_flat_location() {
-        let base = Path::new("/models");
-        let (m, t) = QWEN2_5_0_5B_INSTRUCT.legacy_flat_paths(base).unwrap();
-        assert_eq!(m, Path::new("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"));
-        assert_eq!(t, Path::new("/models/tokenizer.json"));
-        assert!(QWEN2_5_CODER_3B_INSTRUCT.legacy_flat_paths(base).is_none());
-    }
 }

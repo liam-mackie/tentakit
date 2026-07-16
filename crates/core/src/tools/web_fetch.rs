@@ -1,6 +1,5 @@
-//! `web.fetch` — a plain HTTP(S) GET ("a full curl") for the agentic ask loop.
-//! Agent-only: the router never suggests it for pasted text, but the agent may
-//! reach for it after a search. Deny-by-default in the agent's allow-list, size-
+//! `web.fetch` — a plain HTTP(S) GET ("a full curl") for the agentic ask loop
+//! to reach for after a search. Deny-by-default in the agent's allow-list, size-
 //! capped, and it refuses obviously-internal hosts to blunt the SSRF surface.
 
 use crate::tool::*;
@@ -28,10 +27,6 @@ impl Tool for WebFetch {
     }
     fn keywords(&self) -> &'static [&'static str] {
         &["web", "fetch", "http", "get", "curl", "url", "download"]
-    }
-    /// Agent-only: kept off the classifier and the palette-paste suggestions.
-    fn agent_only(&self) -> bool {
-        true
     }
     fn params(&self) -> Vec<ParamSpec> {
         vec![ParamSpec::text("url", "URL", "")]

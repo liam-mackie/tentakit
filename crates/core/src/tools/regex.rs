@@ -12,7 +12,8 @@ use crate::tool::*;
 
 /// Collection stops here — far beyond any real use, it only bounds pathology.
 const MATCH_CAP: usize = 10_000;
-/// Sections rendered per run; the rest collapse into a trailing summary row.
+/// Sections rendered per run by default; the rest collapse into a trailing
+/// summary row. The unspec'd `limit` param raises it (the UI's "Show more").
 const SECTION_CAP: usize = 100;
 /// Highlight spans handed to the UI; rich text slows down far past this.
 const MARK_CAP: usize = 1_000;
@@ -38,13 +39,14 @@ impl Tool for RegexTest {
             "grep", "replace", "substitute", "pcre", "ecma",
         ]
     }
-    /// The pattern param is the whole tool; an AI suggestion can't supply it,
-    /// so routing pasted text here would always dead-end at "enter a pattern".
-    fn ai_excluded(&self) -> bool {
-        true
-    }
     fn live(&self) -> bool {
         true
+    }
+    /// The body is the match list (or substitution result), not a
+    /// transformation to commit — and the tool has its own "replace" mode, so
+    /// a panel-level Replace next to it only confuses.
+    fn replaceable(&self) -> bool {
+        false
     }
     fn params(&self) -> Vec<ParamSpec> {
         vec![
@@ -89,8 +91,11 @@ impl Tool for RegexTest {
                 matches.iter().map(|m| &text[m.range.clone()]).collect::<Vec<_>>().join("\n"),
             )
         };
+        // `limit` is set by the UI's "Show more", not a ParamSpec control.
+        let limit =
+            params.get("limit").and_then(|v| v.parse().ok()).unwrap_or(SECTION_CAP);
         out = out
-            .with_sections(match_sections(text, &matches, &names))
+            .with_sections(match_sections(text, &matches, &names, limit))
             .with_marks(build_marks(text, &matches, &names));
         Ok(out)
     }
@@ -334,41 +339,78 @@ fn replace_all(
     (out, marks)
 }
 
-fn span(r: &Range<usize>) -> String {
-    format!("{}–{}", r.start, r.end)
+/// Line starts (byte offsets) of a text, for mapping match offsets to the
+/// `Ln 3, Col 5` labels the sections show. Built once per run.
+struct LineIndex(Vec<usize>);
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            text.bytes().enumerate().filter(|&(_, b)| b == b'\n').map(|(i, _)| i + 1),
+        );
+        Self(starts)
+    }
+
+    /// The 1-based (line, column) of a byte offset; columns count characters,
+    /// not bytes, so the label matches what a reader would count.
+    fn line_col(&self, text: &str, offset: usize) -> (usize, usize) {
+        let line = self.0.partition_point(|&start| start <= offset);
+        let col = text[self.0[line - 1]..offset].chars().count() + 1;
+        (line, col)
+    }
+
+    fn label(&self, text: &str, offset: usize) -> String {
+        let (line, col) = self.line_col(text, offset);
+        format!("Ln {line}, Col {col}")
+    }
 }
 
-/// One section per match — `$0` then each group, named groups labelled — with
-/// a trailing summary when the list is cut at [`SECTION_CAP`].
-fn match_sections(text: &str, matches: &[MatchData], names: &Names) -> Vec<Section> {
+/// One section per match — `$0` then each group, named groups labelled — each
+/// anchored at its match's start, with a trailing summary when the list is cut
+/// at `limit`.
+fn match_sections(
+    text: &str,
+    matches: &[MatchData],
+    names: &Names,
+    limit: usize,
+) -> Vec<Section> {
     if matches.is_empty() {
         return vec![Section::new(
             "Matches",
             vec![Row::new("", "No matches").status(RowStatus::Warn)],
         )];
     }
+    let index = LineIndex::new(text);
     let mut sections = Vec::new();
-    for (i, m) in matches.iter().take(SECTION_CAP).enumerate() {
-        let mut rows =
-            vec![Row::new("$0", &text[m.range.clone()]).note(span(&m.range))];
+    for (i, m) in matches.iter().take(limit).enumerate() {
+        let mut rows = vec![
+            Row::new("$0", &text[m.range.clone()]).note(index.label(text, m.range.start)),
+        ];
         for (g, group) in m.groups.iter().enumerate() {
             let key = match names.get(g).and_then(|n| n.as_deref()) {
                 Some(name) => format!("${} {name}", g + 1),
                 None => format!("${}", g + 1),
             };
             rows.push(match group {
-                Some(r) => Row::new(key, &text[r.clone()]).note(span(r)),
+                Some(r) => Row::new(key, &text[r.clone()]).note(index.label(text, r.start)),
                 None => Row::new(key, "—").note("no match"),
             });
         }
-        sections.push(Section::new(format!("Match {} · {}", i + 1, span(&m.range)), rows));
+        sections.push(
+            Section::new(
+                format!("Match {} · {}", i + 1, index.label(text, m.range.start)),
+                rows,
+            )
+            .anchor(m.range.start),
+        );
     }
-    if matches.len() > SECTION_CAP {
+    if matches.len() > limit {
         sections.push(Section::new(
             "Truncated",
             vec![Row::new(
                 "",
-                format!("showing first {SECTION_CAP} of {} matches", matches.len()),
+                format!("showing first {limit} of {} matches", matches.len()),
             )
             .status(RowStatus::Warn)],
         ));
@@ -426,7 +468,9 @@ mod tests {
             .unwrap();
         assert_eq!(out.body, "2024-01-15");
         let rows = &out.sections[0].rows;
-        assert_eq!(out.sections[0].title, "Match 1 · 7–17");
+        assert_eq!(out.sections[0].title, "Match 1 · Ln 1, Col 8");
+        assert_eq!(out.sections[0].anchor, Some(7));
+        assert_eq!(rows[0].note.as_deref(), Some("Ln 1, Col 8"));
         assert_eq!((rows[0].key.as_str(), rows[0].value.as_str()), ("$0", "2024-01-15"));
         assert_eq!((rows[1].key.as_str(), rows[1].value.as_str()), ("$1 year", "2024"));
         assert_eq!((rows[2].key.as_str(), rows[2].value.as_str()), ("$2", "01"));
@@ -564,6 +608,31 @@ mod tests {
             assert!(marks.text.is_char_boundary(mark.range.end));
         }
         assert_eq!(out.body, "é\nö");
+    }
+
+    #[test]
+    fn positions_are_line_and_column() {
+        // Lines are 1-based and reset the column; columns count characters,
+        // so the multibyte é shifts bytes but not the reported column.
+        let out = run("héllo\nsee 42", &[("pattern", r"\d+")]).unwrap();
+        assert_eq!(out.sections[0].title, "Match 1 · Ln 2, Col 5");
+        assert_eq!(out.sections[0].anchor, Some(11));
+        let out = run("héllo", &[("pattern", "llo")]).unwrap();
+        assert_eq!(out.sections[0].title, "Match 1 · Ln 1, Col 3");
+    }
+
+    #[test]
+    fn sections_page_with_the_limit_param() {
+        let text = "x ".repeat(150);
+        // Default cap: 100 match sections plus the truncated summary.
+        let out = run(&text, &[("pattern", "x")]).unwrap();
+        assert_eq!(out.sections.len(), 101);
+        assert_eq!(out.sections[100].title, "Truncated");
+        assert_eq!(out.sections[100].rows[0].value, "showing first 100 of 150 matches");
+        // A raised limit pages more in; past the total, the summary goes away.
+        let out = run(&text, &[("pattern", "x"), ("limit", "150")]).unwrap();
+        assert_eq!(out.sections.len(), 150);
+        assert!(out.sections.iter().all(|s| s.anchor.is_some()));
     }
 
     #[test]

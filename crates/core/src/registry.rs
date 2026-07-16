@@ -22,18 +22,6 @@ impl Registry {
         self.tools.iter().find(|t| t.id() == id).map(Box::as_ref)
     }
 
-    /// The `(id, name, description)` catalogue offered to the AI classifier. Tools
-    /// that opt out of AI (`ai_excluded`, e.g. `shell.run`) and tools that exist
-    /// only for the agentic loop (`agent_only`, e.g. `web.*`) are left out, so the
-    /// router can only ever route to a safe, side-effect-free transform.
-    pub fn classifier_candidates(&self) -> Vec<(&'static str, &'static str, &'static str)> {
-        self.tools
-            .iter()
-            .filter(|t| !t.ai_excluded() && !t.agent_only())
-            .map(|t| (t.id(), t.name(), t.description()))
-            .collect()
-    }
-
     /// Fuzzy search over name, id, and keywords. Empty query returns everything
     /// in registration order; otherwise results are sorted by score desc, name asc.
     pub fn search(&self, query: &str) -> Vec<&dyn Tool> {
@@ -107,20 +95,5 @@ mod tests {
     #[test]
     fn unrelated_query_matches_nothing() {
         assert!(ids("zzzzz").is_empty());
-    }
-
-    #[test]
-    fn classifier_candidates_exclude_shell_run() {
-        let reg = Registry::with_builtins();
-        // shell.run has side effects, so the AI classifier must never see it as a
-        // candidate — even though it is a real, searchable tool.
-        assert!(reg.get("shell.run").is_some(), "shell.run should still be a registered tool");
-        let candidates = reg.classifier_candidates();
-        assert!(
-            !candidates.iter().any(|(id, _, _)| *id == "shell.run"),
-            "shell.run must not be an AI classifier candidate"
-        );
-        // The safe transforms are still offered.
-        assert!(candidates.iter().any(|(id, _, _)| *id == "jwt.decode"));
     }
 }

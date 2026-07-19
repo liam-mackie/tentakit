@@ -209,6 +209,19 @@ pub fn pill(bg: Color, fg: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// A full-width diff-line band: a subtle wash behind an added or removed line
+/// (`bg` is `None` for unchanged context), square so consecutive lines read as
+/// one block rather than a stack of pills.
+pub fn diff_line(bg: Option<Color>, fg: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        text_color: Some(fg),
+        background: bg.map(Background::Color),
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 pub fn tag(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         text_color: Some(t.fg_muted),

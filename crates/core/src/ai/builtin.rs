@@ -4,7 +4,7 @@
 //! provider and downloaded the files. Metal on macOS, CPU everywhere else.
 
 use super::catalog::ModelSpec;
-use super::{download, AgentEvent, AiError, Provider, ToolCall, ToolCallResult, ToolDef};
+use super::{download, AgentEvent, AiError, Provider, ToolCall, ToolCallResult, ToolDef, Turn};
 use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor, D};
 use candle_transformers::models::quantized_qwen2::ModelWeights;
@@ -89,12 +89,25 @@ impl Builtin {
 }
 
 impl Provider for Builtin {
-    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
+    fn ask_with(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        history: &[Turn],
+    ) -> Result<String, AiError> {
         // An empty system falls back to the default identity so the template
         // always has a system turn.
         let system = if system.trim().is_empty() { SYSTEM } else { system };
         let user = super::ask_user_turn(context, question);
-        self.generate_ask(system, &user)
+        // No history is the plain two-turn prompt; a follow-up replays the prior
+        // exchanges before the live user turn.
+        if history.is_empty() {
+            return self.generate_ask(system, &user);
+        }
+        let mut turns = history_turns(history);
+        turns.push(("user", user));
+        self.generate_prompt(&render_chatml(system, &turns), MAX_ASK_TOKENS)
     }
 
     /// A tool-calling loop using the native Qwen2.5 function-calling convention
@@ -106,19 +119,22 @@ impl Provider for Builtin {
         system: &str,
         question: &str,
         context: &str,
+        history: &[Turn],
         tools: &[ToolDef],
         exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
         events: &mut dyn FnMut(AgentEvent),
         max_steps: usize,
     ) -> Result<String, AiError> {
         if tools.is_empty() || max_steps == 0 {
-            return self.ask_with(system, question, context);
+            return self.ask_with(system, question, context, history);
         }
 
         let base = if system.trim().is_empty() { SYSTEM } else { system };
         let sys = tools_system_prompt(base, tools);
-        // The conversation turns after the system turn — grown each round.
-        let mut turns: Vec<(&str, String)> = vec![("user", super::ask_user_turn(context, question))];
+        // The conversation turns after the system turn — the ongoing ask's prior
+        // exchanges first, then the live user turn, grown each round.
+        let mut turns: Vec<(&str, String)> = history_turns(history);
+        turns.push(("user", super::ask_user_turn(context, question)));
 
         for _ in 0..max_steps {
             let reply = self.generate_prompt(&render_chatml(&sys, &turns), MAX_AGENT_TOKENS)?;
@@ -188,6 +204,18 @@ fn tools_system_prompt(base: &str, tools: &[ToolDef]) -> String {
 
 /// Render a system turn plus a list of `(role, content)` turns as ChatML, primed
 /// for the assistant to respond.
+/// The ongoing ask's prior exchanges as ChatML `(role, content)` turns —
+/// each question as a user turn, each answer as an assistant turn — ready to
+/// sit ahead of the live turn.
+fn history_turns(history: &[Turn]) -> Vec<(&'static str, String)> {
+    let mut turns = Vec::with_capacity(history.len() * 2);
+    for turn in history {
+        turns.push(("user", turn.question.clone()));
+        turns.push(("assistant", turn.answer.clone()));
+    }
+    turns
+}
+
 fn render_chatml(system: &str, turns: &[(&str, String)]) -> String {
     let mut s = format!("<|im_start|>system\n{system}<|im_end|>\n");
     for (role, content) in turns {
@@ -415,7 +443,7 @@ mod tests {
             std::env::temp_dir().join("tentakit-nonexistent-models-ask"),
             &catalog::QWEN2_5_CODER_7B_INSTRUCT,
         );
-        assert!(matches!(b.ask_with("", "hello", ""), Err(AiError::ModelMissing)));
+        assert!(matches!(b.ask_with("", "hello", "", &[]), Err(AiError::ModelMissing)));
     }
 
     fn tool(name: &str) -> ToolDef {

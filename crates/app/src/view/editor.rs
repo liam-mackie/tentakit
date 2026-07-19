@@ -7,7 +7,7 @@
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::text::LineHeight;
 use iced::widget::{
-    Row, Space, button, container, mouse_area, row, scrollable, stack, text, text_input,
+    Row, Space, button, column, container, mouse_area, row, scrollable, stack, text, text_input,
 };
 use iced::{Element, Length, Padding, Point, Size};
 use tentakit_core::Detection;
@@ -151,9 +151,84 @@ fn tab_item(app: &App, t: Tokens, i: usize) -> Element<'_, Message> {
 /// widget state, dropping focus and the caret mid-paste. A fixed three-layer
 /// stack means only layers 1 and 2 ever rebuild.
 pub fn editor_area(app: &App, t: Tokens) -> Element<'_, Message> {
+    // Regex replace mode turns the edit area into a live before→after preview of
+    // the whole buffer, in place of the editable text — the substitution shown
+    // where the text was, with a "Replace all" that commits it. The editor (and
+    // its caret overlay) returns the moment replace mode ends or the pattern is
+    // cleared. Suppressed while a popup owns the caret.
+    if app.popup.is_none()
+        && let Some((original, replaced)) = app.regex_replace_preview()
+    {
+        return replace_preview(t, original, replaced, app.diff_split());
+    }
+
     let body = container(editor(app, t)).width(Length::Fill).height(Length::Fill);
     let overlay = caret_overlay(app, t).unwrap_or_else(|| Space::new().into());
     stack![body, watermark(app, t), overlay].width(Length::Fill).height(Length::Fill).into()
+}
+
+/// The regex replace preview that fills the edit area: a "CHANGES" header with
+/// the unified/split toggle and the "Replace all" commit, over the whole-buffer
+/// diff. Per-match replace stays on the match cards in the panel below.
+fn replace_preview<'a>(
+    t: Tokens,
+    original: &str,
+    replaced: &str,
+    split: bool,
+) -> Element<'a, Message> {
+    let replace_all = button(
+        row![
+            icon(icons::ARROW_LEFT_RIGHT, 13.0).color(t.on_accent),
+            text("Replace all").size(12.0).font(theme::medium()).color(t.on_accent),
+        ]
+        .spacing(6.0)
+        .align_y(Vertical::Center),
+    )
+    .on_press(Message::ReplaceAllMatches)
+    .padding(pad(5.0, 11.0))
+    .style(theme::primary_button(t));
+
+    let head = row![
+        text("CHANGES").size(10.5).font(theme::semibold()).color(t.fg_faint),
+        diff_toggle(t, split),
+        Space::new().width(Length::Fill),
+        replace_all,
+    ]
+    .spacing(10.0)
+    .align_y(Vertical::Center);
+
+    let body = if split {
+        super::diff::split_view(t, original, replaced)
+    } else {
+        super::diff::view(t, original, replaced)
+    };
+    let diff = scrollable(body)
+        .spacing(6.0)
+        .style(theme::scroll(t))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    container(column![head, diff].spacing(10.0))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(pad(EDITOR_PAD_V, EDITOR_PAD_H))
+        .into()
+}
+
+/// The unified/side-by-side segmented toggle in the preview header. Each segment
+/// sets its style explicitly (clicking the active one is a no-op), mirroring the
+/// panel's param segments.
+fn diff_toggle(t: Tokens, split: bool) -> Element<'static, Message> {
+    let seg = |label: &'static str, active: bool, to: bool| {
+        button(text(label).size(11.5).color(if active { t.on_accent } else { t.fg_muted }))
+            .on_press(Message::SetDiffSplit(to))
+            .padding(pad(4.0, 9.0))
+            .style(theme::segment_button(t, active))
+    };
+    container(row![seg("Unified", !split, false), seg("Split", split, true)].spacing(2.0))
+        .padding(2.0)
+        .style(theme::tile(t))
+        .into()
 }
 
 /// The empty tab's brand moment, centred in the paste box: the faint tentacle

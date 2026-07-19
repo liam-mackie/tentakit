@@ -103,10 +103,10 @@ pub fn run() -> iced::Result {
 }
 
 /// The Spotlight-style summon window, opened at `position` (the remembered spot
-/// when known, else centred).
-fn window_settings(position: window::Position) -> window::Settings {
+/// when known, else centred) and `size` (the size it was last left at).
+fn window_settings(position: window::Position, size: iced::Size) -> window::Settings {
     window::Settings {
-        size: capture_size().unwrap_or(iced::Size::new(980.0, 640.0)),
+        size,
         min_size: Some(iced::Size::new(760.0, 480.0)),
         position,
         decorations: false,
@@ -115,6 +115,20 @@ fn window_settings(position: window::Position) -> window::Settings {
         level: window::Level::AlwaysOnTop,
         ..window::Settings::default()
     }
+}
+
+/// The default window size, and the floor a persisted size is clamped to.
+const DEFAULT_SIZE: iced::Size = iced::Size::new(980.0, 640.0);
+const MIN_SIZE: iced::Size = iced::Size::new(760.0, 480.0);
+
+/// The size a window should open at: the capture-harness override wins, then the
+/// last size the user left (from config), then the default — clamped to the
+/// resize floor so a bad persisted value can't open a window too small to use.
+fn opening_size(config: &Config) -> iced::Size {
+    let size = capture_size()
+        .or_else(|| config.window_size.map(|(w, h)| iced::Size::new(w, h)))
+        .unwrap_or(DEFAULT_SIZE);
+    iced::Size::new(size.width.max(MIN_SIZE.width), size.height.max(MIN_SIZE.height))
 }
 
 /// `TENTAKIT_SIZE=WxH` pins the window size for capture harnesses that need to
@@ -422,16 +436,35 @@ pub(crate) struct ToolRun {
     pub rev: u64,
 }
 
-/// A free-form "Ask AI" run bound to a tab: the question, which provider is
-/// answering, and its outcome. It starts [`AskState::Pending`] and lands async
-/// — a worker thread posts [`Message::AskAnswered`], which is dropped unless the
-/// tab still holds this exact `id` (superseded/closed asks fall away silently).
+/// A free-form "Ask AI" conversation bound to a tab: an ordered transcript of
+/// turns against one provider. The first turn starts from the palette; a
+/// follow-up (the composer under the reply) pushes another turn and re-dispatches
+/// with the earlier turns as history, so the model continues where it left off.
+/// Each turn lands async — a worker posts [`Message::AskAnswered`] /
+/// [`Message::AgentAnswered`], dropped unless the tab still holds this exact
+/// `id` (superseded/closed conversations fall away silently).
 pub(crate) struct AskRun {
-    /// Monotonic per-dispatch id, the staleness fence for late worker results.
+    /// Monotonic per-turn id, the staleness fence for late worker results —
+    /// bumped on every dispatched turn, so a superseded turn's late reply drops.
     pub id: u64,
-    pub question: String,
     /// "Built-in", "OpenAI", or "Anthropic" — echoed in the panel header.
     pub provider: &'static str,
+    /// The exchanges so far, in order. The last is the current turn: in flight
+    /// while [`AskState::Pending`], then holding its answer.
+    pub turns: Vec<AskTurn>,
+    /// The follow-up composer's draft for this conversation. Kept on the run so
+    /// it survives tab switches and clears on send.
+    pub draft: String,
+    /// Whether the agent trace is shown. Starts from the user's "Show activity"
+    /// setting so a running ask narrates live, collapses when the answer lands,
+    /// and the header toggle flips it any time. One switch for the whole thread.
+    pub trace_open: bool,
+}
+
+/// One exchange of an [`AskRun`]: the question, its outcome, any buffer edits the
+/// agent staged for it, and that turn's slice of the agentic narration.
+pub(crate) struct AskTurn {
+    pub question: String,
     pub state: AskState,
     /// Buffer edits the agent proposed, awaiting the user's Apply in `Propose`
     /// mode. Empty for a plain ask and after applying/discarding.
@@ -440,10 +473,45 @@ pub(crate) struct AskRun {
     /// arrival order. Streaming thinking arrives as many small `Thinking`
     /// entries; the view coalesces consecutive ones.
     pub trace: Vec<AgentEvent>,
-    /// Whether the trace is currently displayed. Starts as the user's "Show
-    /// activity" setting so a running ask narrates live, auto-collapses when
-    /// the answer lands, and the panel-header toggle flips it any time.
-    pub trace_open: bool,
+}
+
+impl AskTurn {
+    fn pending(question: String) -> Self {
+        Self { question, state: AskState::Pending, staged: Vec::new(), trace: Vec::new() }
+    }
+}
+
+impl AskRun {
+    /// The current (last) turn — the one in flight, or the most recent answer.
+    /// A run always holds at least one turn, so this never fails.
+    pub(crate) fn current(&self) -> &AskTurn {
+        self.turns.last().expect("an ask always has at least one turn")
+    }
+
+    fn current_mut(&mut self) -> &mut AskTurn {
+        self.turns.last_mut().expect("an ask always has at least one turn")
+    }
+
+    /// Whether a follow-up can be sent now — the current turn has settled, so
+    /// there is no in-flight dispatch to race.
+    pub(crate) fn can_follow_up(&self) -> bool {
+        !matches!(self.current().state, AskState::Pending)
+    }
+
+    /// The completed exchanges to replay as history for the next turn: every
+    /// turn that produced an answer (a failed or in-flight turn carries none).
+    fn history(&self) -> Vec<tentakit_core::ai::Turn> {
+        self.turns
+            .iter()
+            .filter_map(|t| match &t.state {
+                AskState::Done(answer) => Some(tentakit_core::ai::Turn {
+                    question: t.question.clone(),
+                    answer: answer.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 pub(crate) enum AskState {
@@ -725,6 +793,14 @@ pub(crate) enum Message {
     /// A match section's jump icon: move the caret to this byte offset of the
     /// buffer, scrolling it into view.
     JumpToOffset(usize),
+    /// Regex replace mode: write the whole substituted result into the editor
+    /// (the "Replace all" control over the changes diff).
+    ReplaceAllMatches,
+    /// Regex replace mode: substitute the single match that starts at this byte
+    /// offset, leaving the rest of the buffer untouched.
+    ReplaceMatch(usize),
+    /// Choose the replace preview's diff style (unified vs side-by-side).
+    SetDiffSplit(bool),
 
     OpenPopup(usize),
     ClosePopup,
@@ -795,6 +871,11 @@ pub(crate) enum Message {
     ApplyAgentEdits,
     /// Drop the active tab's staged agent edits without applying (Discard).
     DiscardAgentEdits,
+    /// The follow-up composer's text changed (the reply box under the answer).
+    AskFollowUpChanged(String),
+    /// Send the follow-up: push a new turn onto the conversation and re-dispatch
+    /// with the earlier turns as history, so the model continues the thread.
+    AskFollowUpSubmit,
     SetAgentApplyMode(ApplyMode),
     SetWebBackend(WebBackend),
     SetWebSearchApiKey(String),
@@ -831,6 +912,11 @@ pub(crate) const EDITOR_ID: &str = "tentakit-editor";
 pub(crate) const RENAME_ID: &str = "tentakit-rename";
 /// The panel's primary expression input (the regex pattern), the ⌘F target.
 pub(crate) const PATTERN_ID: &str = "tentakit-pattern";
+/// The palette's scrollable tool list, snapped to keep the arrow-key selection
+/// in view (see [`App::palette_snap`]).
+pub(crate) const PALETTE_LIST_ID: &str = "tentakit-palette-list";
+/// The ask panel's follow-up composer, focused when a conversation answer lands.
+pub(crate) const FOLLOWUP_ID: &str = "tentakit-followup";
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -965,8 +1051,9 @@ impl App {
             .unwrap_or(25);
 
         // A fresh process always opens centred; a summon after a hide reopens
-        // wherever the window last sat (tracked in-memory only, never saved).
-        let settings = window_settings(window::Position::Centered);
+        // wherever the window last sat (position tracked in-memory only). The
+        // size, though, is restored from config so a resize survives a restart.
+        let settings = window_settings(window::Position::Centered, opening_size(&config));
         let win_size = settings.size;
         let (id, open) = window::open(settings);
 
@@ -1062,7 +1149,7 @@ impl App {
         if let Some(question) = ask_boot
             && let Some(cfg) = app.provider_config()
         {
-            app.dispatch_ask(cfg, question.trim().to_string());
+            app.dispatch_ask(cfg, question.trim().to_string(), false);
         }
         // TENTAKIT_SAVE_TO saves the active tab at boot (a headless stand-in for
         // ⌘⇧S): write, adopt the path, rename to the file stem, and flash — the
@@ -1340,6 +1427,15 @@ impl App {
                 Task::none()
             }
             Message::ReplaceWithOutput => self.replace_with_output(),
+            Message::ReplaceAllMatches => self.replace_all_matches(),
+            Message::ReplaceMatch(offset) => self.replace_match(offset),
+            Message::SetDiffSplit(split) => {
+                if self.config.diff_split != split {
+                    self.config.diff_split = split;
+                    self.config.save();
+                }
+                Task::none()
+            }
             Message::RunTool(id) => {
                 self.run_from_catalog(&id);
                 Task::none()
@@ -1473,6 +1569,7 @@ impl App {
                         let next = self.palette_selected as i32 + delta;
                         self.palette_selected = next.rem_euclid(len) as usize;
                     }
+                    return self.palette_snap();
                 }
                 Task::none()
             }
@@ -1676,13 +1773,14 @@ impl App {
             }
             Message::AgentProgress { tab_id, id, event } => {
                 // Same staleness fence as the terminal messages: only a still-
-                // pending ask with this exact id accumulates trace.
+                // pending ask with this exact id accumulates trace, onto its
+                // current turn.
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
                     && let Some(ask) = tab.ask.as_mut()
                     && ask.id == id
-                    && matches!(ask.state, AskState::Pending)
+                    && matches!(ask.current().state, AskState::Pending)
                 {
-                    ask.trace.push(event);
+                    ask.current_mut().trace.push(event);
                 }
                 Task::none()
             }
@@ -1700,7 +1798,7 @@ impl App {
                             ApplyMode::Auto => self.apply_staged(idx, &staged),
                             ApplyMode::Propose => {
                                 if let Some(ask) = self.tabs[idx].ask.as_mut() {
-                                    ask.staged = staged;
+                                    ask.current_mut().staged = staged;
                                 }
                             }
                         }
@@ -1713,17 +1811,24 @@ impl App {
                 let staged = self.tabs[self.active]
                     .ask
                     .as_mut()
-                    .map(|a| std::mem::take(&mut a.staged))
+                    .map(|a| std::mem::take(&mut a.current_mut().staged))
                     .unwrap_or_default();
                 self.apply_staged(self.active, &staged);
                 Task::none()
             }
             Message::DiscardAgentEdits => {
                 if let Some(ask) = self.tabs[self.active].ask.as_mut() {
-                    ask.staged.clear();
+                    ask.current_mut().staged.clear();
                 }
                 Task::none()
             }
+            Message::AskFollowUpChanged(value) => {
+                if let Some(ask) = self.tabs[self.active].ask.as_mut() {
+                    ask.draft = value;
+                }
+                Task::none()
+            }
+            Message::AskFollowUpSubmit => self.submit_follow_up(),
             Message::FocusEditor => {
                 // With the popup open, Tab belongs to it: insert the candidate.
                 if self.popup.is_some() {
@@ -1758,12 +1863,20 @@ impl App {
                     self.focused = false;
                 }
                 // A hidden window may be the last thing before the process is
-                // backgrounded indefinitely; get tab content on disk now.
+                // backgrounded indefinitely; get tab content — and the window
+                // size the user left — on disk now.
                 self.flush(true);
+                self.config.save();
                 Task::none()
             }
             Message::WindowResized(size) => {
                 self.win_size = size;
+                // Remember the size so a summon (and the next launch) reopens at
+                // it. The capture-harness override (TENTAKIT_SIZE) is a test
+                // geometry, not the user's choice, so it is never persisted.
+                if capture_size().is_none() {
+                    self.config.window_size = Some((size.width, size.height));
+                }
                 Task::none()
             }
             Message::WindowMoved(point) => {
@@ -1801,6 +1914,7 @@ impl App {
             Message::Escape => self.escape(),
             Message::Quit => {
                 self.flush(true);
+                self.config.save();
                 iced::exit()
             }
             Message::Tick => {
@@ -2133,6 +2247,13 @@ impl App {
         self.selection_text().unwrap_or_else(|| self.tabs[self.active].content.text())
     }
 
+    /// What an agent `editor.replace` would overwrite — the selection when one
+    /// is live, else the whole buffer — so the proposed-edit diff previews
+    /// against exactly what Apply will replace.
+    pub(crate) fn edit_base(&self) -> String {
+        self.input_text()
+    }
+
     fn rebuild_palette(&mut self) {
         // Ask mode owns the whole card (a mode panel, not a list), so there are
         // no tool rows to build or select.
@@ -2225,6 +2346,22 @@ impl App {
         self.palette_rows.len() + usize::from(self.palette_has_ask_row())
     }
 
+    /// Keep the arrow-key selection visible in the palette's scrollable list.
+    /// The list only scrolls past seven rows (see [`view::palette`]); below that
+    /// this snap targets no widget and is a harmless no-op. Rows are uniform
+    /// height, so snapping to the selection's fraction of the list tracks the
+    /// highlight closely — the "Ask AI" row past the tools clamps to the bottom.
+    fn palette_snap(&self) -> Task<Message> {
+        if self.palette_rows.len() <= 7 {
+            return Task::none();
+        }
+        let y = self.palette_selected as f32 / self.palette_rows.len().saturating_sub(1).max(1) as f32;
+        operation::snap_to(
+            PALETTE_LIST_ID,
+            iced::widget::scrollable::RelativeOffset { x: 0.0, y: y.clamp(0.0, 1.0) },
+        )
+    }
+
     /// Whether an ask can run now, or which not-ready state to explain instead.
     pub(crate) fn ask_avail(&self) -> AskAvail {
         match self.config.ai.provider {
@@ -2283,14 +2420,87 @@ impl App {
             return Task::none();
         }
         self.palette_open = false;
-        // Ask is agentic whenever the provider can tool-call; the plain ask is
-        // the fallback for the local models that can't.
-        if self.agent_capable(&cfg) {
-            self.dispatch_agentic(cfg, question);
-        } else {
-            self.dispatch_ask(cfg, question);
-        }
+        // A palette ask always starts a fresh conversation (`continue` = false),
+        // superseding any conversation the panel was showing.
+        self.dispatch_turn(cfg, question, false);
         Task::none()
+    }
+
+    /// ⏎ in the follow-up composer: continue the live conversation with another
+    /// turn. Inert unless a settled conversation is showing, the draft is
+    /// non-empty, and a provider is still ready.
+    fn submit_follow_up(&mut self) -> Task<Message> {
+        let ready = self
+            .tabs[self.active]
+            .ask
+            .as_ref()
+            .is_some_and(|a| a.can_follow_up() && !a.draft.trim().is_empty());
+        if !ready {
+            return Task::none();
+        }
+        let Some(cfg) = self.provider_config() else { return Task::none() };
+        let question = self.tabs[self.active].ask.as_ref().map(|a| a.draft.trim().to_string());
+        let Some(question) = question.filter(|q| !q.is_empty()) else { return Task::none() };
+        if let Some(ask) = self.tabs[self.active].ask.as_mut() {
+            ask.draft.clear();
+        }
+        self.dispatch_turn(cfg, question, true);
+        Task::none()
+    }
+
+    /// Dispatch one ask turn. `continue_conv` continues the tab's live
+    /// conversation (a follow-up) when set, else starts a fresh one. Ask is
+    /// agentic whenever the provider can tool-call; the plain ask is the
+    /// fallback for the local models that can't.
+    fn dispatch_turn(&mut self, cfg: ProviderConfig, question: String, continue_conv: bool) {
+        if self.agent_capable(&cfg) {
+            self.dispatch_agentic(cfg, question, continue_conv);
+        } else {
+            self.dispatch_ask(cfg, question, continue_conv);
+        }
+    }
+
+    /// Set up the next ask turn on the active tab — starting a fresh conversation
+    /// or appending a follow-up to the live one — and return `(id, tab_id,
+    /// history)` for the worker: the fence id, the owning tab, and the prior
+    /// exchanges to replay. A fresh turn clears any tool-panel run; a follow-up
+    /// keeps the thread. `trace_open` seeds the (agentic) narration toggle.
+    fn begin_ask_turn(
+        &mut self,
+        question: String,
+        provider: &'static str,
+        trace_open: bool,
+        continue_conv: bool,
+    ) -> (u64, u64, Vec<tentakit_core::ai::Turn>) {
+        let id = self.next_ask_id;
+        self.next_ask_id += 1;
+        let tab_id = self.active_tab().id;
+        let history = match self.tabs[self.active].ask.as_mut() {
+            // Continue the live conversation with another turn.
+            Some(ask) if continue_conv => {
+                let history = ask.history();
+                ask.id = id;
+                ask.provider = provider;
+                ask.trace_open = trace_open;
+                ask.turns.push(AskTurn::pending(question));
+                history
+            }
+            // Start fresh, superseding any tool-panel run or prior conversation.
+            _ => {
+                self.tabs[self.active].output = None;
+                self.tabs[self.active].ask = Some(AskRun {
+                    id,
+                    provider,
+                    turns: vec![AskTurn::pending(question)],
+                    draft: String::new(),
+                    trace_open,
+                });
+                Vec::new()
+            }
+        };
+        self.screen = ViewKind::Editor;
+        self.copied = None;
+        (id, tab_id, history)
     }
 
     /// Run `question` about the active tab's context on a background thread, and
@@ -2300,31 +2510,16 @@ impl App {
     /// UI and the CLI ask over exactly the same ground truth. The request is
     /// assembled here (cheap, pure) and moved into the worker, which sends it via
     /// `ask_with` so the guidance lands in a real system turn.
-    fn dispatch_ask(&mut self, cfg: ProviderConfig, question: String) {
-        let id = self.next_ask_id;
-        self.next_ask_id += 1;
-        let tab_id = self.active_tab().id;
+    fn dispatch_ask(&mut self, cfg: ProviderConfig, question: String, continue_conv: bool) {
         let provider = provider_label(cfg.kind());
+        let (id, tab_id, history) = self.begin_ask_turn(question.clone(), provider, false, continue_conv);
         let request = build_ask(&self.input_text(), &self.registry, ai_now(), AskMode::Plain);
-
-        self.tabs[self.active].output = None;
-        self.tabs[self.active].ask = Some(AskRun {
-            id,
-            question: question.clone(),
-            provider,
-            state: AskState::Pending,
-            staged: Vec::new(),
-            trace: Vec::new(),
-            trace_open: false,
-        });
-        self.screen = ViewKind::Editor;
-        self.copied = None;
 
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
             let provider = cfg.build();
             let result = provider
-                .ask_with(&request.system, &question, &request.context)
+                .ask_with(&request.system, &question, &request.context, &history)
                 .map_err(|e| e.to_string());
             if let Some(tx) = tx {
                 let _ = tx.unbounded_send(Message::AskAnswered { tab_id, id, result });
@@ -2338,30 +2533,17 @@ impl App {
     /// thread and moved in; the tools run against a fresh registry inside the
     /// worker, and any buffer edits ride back as `staged` for the UI thread to
     /// apply (the worker can't touch the tabs).
-    fn dispatch_agentic(&mut self, cfg: ProviderConfig, question: String) {
-        let id = self.next_ask_id;
-        self.next_ask_id += 1;
-        let tab_id = self.active_tab().id;
+    fn dispatch_agentic(&mut self, cfg: ProviderConfig, question: String, continue_conv: bool) {
         let provider = provider_label(cfg.kind());
+        // Narrate live per the user's setting; landing collapses it.
+        let trace_open = self.config.ai.show_agent_trace;
+        let (id, tab_id, history) =
+            self.begin_ask_turn(question.clone(), provider, trace_open, continue_conv);
         let input = self.input_text();
         let request = build_ask(&input, &self.registry, ai_now(), AskMode::Agentic);
         let tools = agent::tool_defs(&self.registry);
         let ai = self.config.ai.clone();
         let max_steps = self.config.ai.agent_max_steps;
-
-        self.tabs[self.active].output = None;
-        self.tabs[self.active].ask = Some(AskRun {
-            id,
-            question: question.clone(),
-            provider,
-            state: AskState::Pending,
-            staged: Vec::new(),
-            trace: Vec::new(),
-            // Narrate live per the user's setting; landing collapses it.
-            trace_open: self.config.ai.show_agent_trace,
-        });
-        self.screen = ViewKind::Editor;
-        self.copied = None;
 
         let tx = WORKER_TX.get().cloned();
         std::thread::spawn(move || {
@@ -2384,6 +2566,7 @@ impl App {
                         &request.system,
                         &question,
                         &request.context,
+                        &history,
                         &tools,
                         &mut exec,
                         &mut events,
@@ -2641,7 +2824,9 @@ impl App {
     /// The clipboard text for the current output: a completed ask's answer, else
     /// structured rows flattened to `key: value`, else the canonical body.
     fn output_text(&self) -> Option<String> {
-        if let Some(AskState::Done(answer)) = self.active_tab().ask.as_ref().map(|a| &a.state) {
+        if let Some(AskState::Done(answer)) =
+            self.active_tab().ask.as_ref().map(|a| &a.current().state)
+        {
             return Some(answer.clone());
         }
         let run = self.tabs[self.active].output.as_ref()?;
@@ -2857,6 +3042,141 @@ impl App {
         Task::none()
     }
 
+    /// Whether the active panel run is a regex substitution — the gate for the
+    /// replace controls (the edit-area diff's "Replace all" and the per-match
+    /// icons) that only the regex tester's replace mode offers.
+    pub(crate) fn is_regex_replace_run(&self) -> bool {
+        self.active_tab().output.as_ref().is_some_and(|run| {
+            run.tool_id == "regex" && run.params.get("mode") == Some("replace")
+        })
+    }
+
+    /// Whether the replace preview renders as a side-by-side (left→right) diff
+    /// rather than the stacked unified one. A remembered view preference.
+    pub(crate) fn diff_split(&self) -> bool {
+        self.config.diff_split
+    }
+
+    /// The `(original, substituted)` whole-text pair for the regex replace
+    /// preview that fills the edit area in replace mode. `None` unless a regex
+    /// replace run has a result (an empty or invalid pattern leaves the editor
+    /// in place instead). The strings borrow the run, which outlives the view.
+    pub(crate) fn regex_replace_preview(&self) -> Option<(&str, &str)> {
+        if !self.is_regex_replace_run() {
+            return None;
+        }
+        let out = self.active_tab().output.as_ref()?.outcome.as_ref().ok()?;
+        let original = out.marks.as_ref()?.text.as_str();
+        let replaced = out.result.as_ref()?.text.as_str();
+        Some((original, replaced))
+    }
+
+    /// The `(matched text, replacement text)` for the regex match whose whole-
+    /// match span starts at `offset`, for the per-match change shown on its
+    /// panel card. Reads the run's own snapshot, so it is display-only and does
+    /// not depend on the buffer being untouched (unlike [`match_replacement`],
+    /// which must map onto the live buffer to apply). Empty replacement is a
+    /// deletion.
+    pub(crate) fn match_diff(&self, offset: usize) -> Option<(String, String)> {
+        if !self.is_regex_replace_run() {
+            return None;
+        }
+        let out = self.active_tab().output.as_ref()?.outcome.as_ref().ok()?;
+        let marks = out.marks.as_ref()?;
+        let whole =
+            marks.marks.iter().find(|m| m.group.is_none() && m.range.start == offset)?;
+        let old = marks.text.get(whole.range.clone())?.to_string();
+        let new = out
+            .result
+            .as_ref()
+            .and_then(|res| {
+                res.marks
+                    .iter()
+                    .find(|m| m.match_index == whole.match_index)
+                    .map(|m| res.text[m.range.clone()].to_string())
+            })
+            .unwrap_or_default();
+        Some((old, new))
+    }
+
+    /// "Replace all": write the whole substituted result into the editor as one
+    /// undo step, then let the live re-run refresh the (now-matchless) panel.
+    /// Mirrors the changes diff exactly — `out.body` is the substituted text,
+    /// and [`replace_in`] targets the selection when the run was scoped to one.
+    fn replace_all_matches(&mut self) -> Task<Message> {
+        if !self.is_regex_replace_run() {
+            return Task::none();
+        }
+        let value = match self.tabs[self.active].output.as_ref() {
+            Some(ToolRun { outcome: Ok(out), .. })
+                if out.marks.as_ref().is_some_and(|m| m.match_count > 0) =>
+            {
+                out.body.clone()
+            }
+            _ => return Task::none(),
+        };
+        let pre = snapshot_of(&self.tabs[self.active].content);
+        self.tabs[self.active].history.record_atomic(pre);
+        self.replace_in(self.active, &value);
+        self.tabs[self.active].dirty = true;
+        self.tabs[self.active].rev += 1;
+        self.rerun_live_output();
+        self.recompute_detections();
+        operation::focus(EDITOR_ID)
+    }
+
+    /// Substitute the single match starting at `offset`, splicing its expanded
+    /// replacement into the buffer and leaving every other match in place. Inert
+    /// unless the run's offsets index the current buffer (the same whole-buffer
+    /// gate the jump icon uses), so the splice lands where the diff showed it.
+    fn replace_match(&mut self, offset: usize) -> Task<Message> {
+        let Some((range, replacement)) = self.match_replacement(offset) else {
+            return Task::none();
+        };
+        let text = self.tabs[self.active].content.text();
+        if range.end > text.len() {
+            return Task::none();
+        }
+        let new_text = format!("{}{}{}", &text[..range.start], replacement, &text[range.end..]);
+        let caret = (range.start + replacement.len()).min(new_text.len());
+        let pre = snapshot_of(&self.tabs[self.active].content);
+        self.tabs[self.active].history.record_atomic(pre);
+        let (line, col) = line_col(&new_text, caret);
+        let tab = &mut self.tabs[self.active];
+        tab.content = text_editor::Content::with_text(&new_text);
+        tab.content.set_cursor(line, col);
+        tab.dirty = true;
+        tab.rev += 1;
+        self.rerun_live_output();
+        self.recompute_detections();
+        operation::focus(EDITOR_ID)
+    }
+
+    /// The `(buffer range, replacement text)` for the regex match whose whole-
+    /// match span starts at `offset`. `None` unless a current regex replace run's
+    /// marks index the live buffer. A match that expands to nothing yields an
+    /// empty replacement (a deletion) — the engine records no injected span for it.
+    fn match_replacement(&self, offset: usize) -> Option<(std::ops::Range<usize>, String)> {
+        self.editor_marked_text()?;
+        if !self.is_regex_replace_run() {
+            return None;
+        }
+        let out = self.active_tab().output.as_ref()?.outcome.as_ref().ok()?;
+        let whole =
+            out.marks.as_ref()?.marks.iter().find(|m| m.group.is_none() && m.range.start == offset)?;
+        let replacement = out
+            .result
+            .as_ref()
+            .and_then(|res| {
+                res.marks
+                    .iter()
+                    .find(|m| m.match_index == whole.match_index)
+                    .map(|m| res.text[m.range.clone()].to_string())
+            })
+            .unwrap_or_default();
+        Some((whole.range.clone(), replacement))
+    }
+
     /// Replaces in `tab_idx`'s buffer: the selection when there is one, else the
     /// whole buffer.
     fn replace_in(&mut self, tab_idx: usize, value: &str) {
@@ -2951,7 +3271,7 @@ impl App {
     fn toggle(&mut self) -> Task<Message> {
         match self.window {
             None => {
-                let (id, open) = window::open(window_settings(self.open_position()));
+                let (id, open) = window::open(window_settings(self.open_position(), self.win_size));
                 self.window = Some(id);
                 open.map(Message::WindowOpened)
             }
@@ -3243,7 +3563,7 @@ impl App {
             .active_tab()
             .ask
             .as_ref()
-            .is_some_and(|ask| matches!(ask.state, AskState::Pending));
+            .is_some_and(|ask| matches!(ask.current().state, AskState::Pending));
         self.focused && (fading || pondering)
     }
 
@@ -3386,6 +3706,14 @@ fn native_key_binding(
     kp: text_editor::KeyPress,
 ) -> Option<text_editor::Binding<Message>> {
     use text_editor::{Binding, Motion};
+
+    // Only a focused editor takes keys. `Binding::from_key_press` gates itself
+    // on this, but the custom ⌥/⌘ delete motions below early-return before it —
+    // so without this check an ⌥⌫ aimed at a focused text_input (the regex
+    // pattern field, a param input) would still chew through the buffer beneath.
+    if !matches!(kp.status, text_editor::Status::Focused { .. }) {
+        return None;
+    }
 
     let m = kp.modifiers;
     if m.command() {
@@ -3546,8 +3874,8 @@ fn ask_transition(ask: bool, current: &str, new: &str) -> (bool, String) {
 /// an already-resolved ask, or a closed slot (`None`) drops the result silently.
 fn land_ask(slot: &mut Option<AskRun>, id: u64, result: Result<String, String>) -> bool {
     match slot {
-        Some(ask) if ask.id == id && matches!(ask.state, AskState::Pending) => {
-            ask.state = match result {
+        Some(ask) if ask.id == id && matches!(ask.current().state, AskState::Pending) => {
+            ask.current_mut().state = match result {
                 Ok(answer) => AskState::Done(answer),
                 Err(err) => AskState::Failed(err),
             };
@@ -3664,7 +3992,8 @@ mod tests {
     }
 
     use super::{
-        AskRun, AskState, Popup, ToolRun, ask_transition, land_ask, replace_eligible, take_popup_run,
+        AskRun, AskState, AskTurn, Popup, ToolRun, ask_transition, land_ask, replace_eligible,
+        take_popup_run,
     };
     use tentakit_core::{Output, Params};
 
@@ -3776,13 +4105,16 @@ mod tests {
     fn pending(id: u64) -> Option<AskRun> {
         Some(AskRun {
             id,
-            question: "q".into(),
             provider: "Built-in",
-            state: AskState::Pending,
-            staged: Vec::new(),
-            trace: Vec::new(),
+            turns: vec![AskTurn::pending("q".into())],
+            draft: String::new(),
             trace_open: true,
         })
+    }
+
+    /// The current turn's state of a slot, for the landing assertions.
+    fn current_state(slot: &Option<AskRun>) -> Option<&AskState> {
+        slot.as_ref().map(|ask| &ask.current().state)
     }
 
     #[test]
@@ -3796,14 +4128,14 @@ mod tests {
     fn ask_result_lands_on_matching_pending() {
         let mut slot = pending(3);
         assert!(land_ask(&mut slot, 3, Ok("answer".into())));
-        assert!(matches!(slot, Some(AskRun { state: AskState::Done(ref a), .. }) if a == "answer"));
+        assert!(matches!(current_state(&slot), Some(AskState::Done(a)) if a == "answer"));
     }
 
     #[test]
     fn ask_result_records_failure() {
         let mut slot = pending(1);
         assert!(land_ask(&mut slot, 1, Err("boom".into())));
-        assert!(matches!(slot, Some(AskRun { state: AskState::Failed(ref e), .. }) if e == "boom"));
+        assert!(matches!(current_state(&slot), Some(AskState::Failed(e)) if e == "boom"));
     }
 
     #[test]
@@ -3811,7 +4143,7 @@ mod tests {
         // A newer ask replaced the slot (id 5); the id-3 result must not land.
         let mut slot = pending(5);
         assert!(!land_ask(&mut slot, 3, Ok("stale".into())));
-        assert!(matches!(slot, Some(AskRun { state: AskState::Pending, .. })));
+        assert!(matches!(current_state(&slot), Some(AskState::Pending)));
     }
 
     #[test]
@@ -3827,7 +4159,29 @@ mod tests {
         assert!(land_ask(&mut slot, 2, Ok("first".into())));
         // Already resolved — a duplicate delivery doesn't overwrite it.
         assert!(!land_ask(&mut slot, 2, Ok("second".into())));
-        assert!(matches!(slot, Some(AskRun { state: AskState::Done(ref a), .. }) if a == "first"));
+        assert!(matches!(current_state(&slot), Some(AskState::Done(a)) if a == "first"));
     }
 
+    #[test]
+    fn follow_up_history_is_the_answered_turns() {
+        // A conversation of two answered turns plus a pending third: the history
+        // replayed to the model is the two completed exchanges, in order.
+        let ask = AskRun {
+            id: 9,
+            provider: "Anthropic",
+            turns: vec![
+                AskTurn { question: "q1".into(), state: AskState::Done("a1".into()), staged: Vec::new(), trace: Vec::new() },
+                AskTurn { question: "q2".into(), state: AskState::Done("a2".into()), staged: Vec::new(), trace: Vec::new() },
+                AskTurn::pending("q3".into()),
+            ],
+            draft: String::new(),
+            trace_open: false,
+        };
+        let history = ask.history();
+        assert_eq!(history.len(), 2);
+        assert_eq!((history[0].question.as_str(), history[0].answer.as_str()), ("q1", "a1"));
+        assert_eq!((history[1].question.as_str(), history[1].answer.as_str()), ("q2", "a2"));
+        // The pending turn (and any failed turn) contributes no history.
+        assert!(ask.can_follow_up() == false);
+    }
 }

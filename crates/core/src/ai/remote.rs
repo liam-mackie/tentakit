@@ -4,7 +4,7 @@
 //! points it at a base URL, names a model, and optionally supplies a key.
 
 use super::{
-    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef,
+    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef, Turn,
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -69,6 +69,28 @@ impl Remote {
         resp.text().map_err(|e| AiError::Request(e.to_string()))
     }
 
+    /// The opening messages for an ask: the system turn (unless empty), then the
+    /// ongoing ask's prior exchanges replayed as user/assistant turns, then the
+    /// live user turn (context + question). The agentic loop grows this further.
+    fn opening_messages(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        history: &[Turn],
+    ) -> Vec<Message> {
+        let mut messages = Vec::with_capacity(history.len() * 2 + 2);
+        if !system.trim().is_empty() {
+            messages.push(Message::system(system));
+        }
+        for turn in history {
+            messages.push(Message::user(turn.question.clone()));
+            messages.push(Message::assistant_text(turn.answer.clone()));
+        }
+        messages.push(Message::user(super::ask_user_turn(context, question)));
+        messages
+    }
+
     fn chat(&self, messages: Vec<Message>, max_tokens: usize) -> Result<String, AiError> {
         let body = ChatRequest {
             model: &self.model,
@@ -124,16 +146,16 @@ impl Remote {
 }
 
 impl Provider for Remote {
-    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
-        // A genuine system message carries the guidance; the user turn is the
-        // context followed by the question. An empty system collapses to a
-        // single user turn.
-        let user = super::ask_user_turn(context, question);
-        let messages = if system.trim().is_empty() {
-            vec![Message::user(user)]
-        } else {
-            vec![Message::system(system), Message::user(user)]
-        };
+    fn ask_with(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        history: &[Turn],
+    ) -> Result<String, AiError> {
+        // A genuine system message carries the guidance; the ongoing ask's prior
+        // exchanges replay next, then the live user turn (context + question).
+        let messages = self.opening_messages(system, question, context, history);
         self.chat(messages, MAX_ASK_TOKENS)
     }
 
@@ -142,6 +164,7 @@ impl Provider for Remote {
         system: &str,
         question: &str,
         context: &str,
+        history: &[Turn],
         tools: &[ToolDef],
         exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
         events: &mut dyn FnMut(AgentEvent),
@@ -149,7 +172,7 @@ impl Provider for Remote {
     ) -> Result<String, AiError> {
         // No tools to offer, or no budget for a round-trip: just answer.
         if tools.is_empty() || max_steps == 0 {
-            return self.ask_with(system, question, context);
+            return self.ask_with(system, question, context, history);
         }
 
         let specs: Vec<ToolSpec> = tools
@@ -164,12 +187,7 @@ impl Provider for Remote {
             })
             .collect();
 
-        let user = super::ask_user_turn(context, question);
-        let mut messages = if system.trim().is_empty() {
-            vec![Message::user(user)]
-        } else {
-            vec![Message::system(system), Message::user(user)]
-        };
+        let mut messages = self.opening_messages(system, question, context, history);
 
         for step in 0..max_steps {
             let body = ChatRequest {
@@ -185,7 +203,7 @@ impl Provider for Remote {
                 // The endpoint may not support tool-calling at all. On the very
                 // first request (before any tool has run) fall back to a plain
                 // ask so the user still gets an answer.
-                Err(_) if step == 0 => return self.ask_with(system, question, context),
+                Err(_) if step == 0 => return self.ask_with(system, question, context, history),
                 Err(e) => return Err(e),
             };
 
@@ -360,6 +378,15 @@ impl Message {
             role: "assistant",
             content,
             tool_calls: (!tool_calls.is_empty()).then_some(tool_calls),
+            tool_call_id: None,
+        }
+    }
+    /// A plain-text assistant turn, for replaying an ongoing ask's prior answers.
+    fn assistant_text(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant",
+            content: Some(content.into()),
+            tool_calls: None,
             tool_call_id: None,
         }
     }
@@ -621,7 +648,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let answer = remote
-            .ask_agentic("sys", "is this valid?", "{}", &tools, &mut exec, &mut |e| events.push(e), 4)
+            .ask_agentic("sys", "is this valid?", "{}", &[], &tools, &mut exec, &mut |e| events.push(e), 4)
             .unwrap();
 
         assert_eq!(answer, "It is valid JSON.");
@@ -769,7 +796,7 @@ mod tests {
 
         let base = format!("http://{addr}/v1");
         let remote = Remote::new(base, "test-model", Some("secret-key".to_string()));
-        let out = remote.ask_with("classify this", "what is it?", "{\"a\":1}").unwrap();
+        let out = remote.ask_with("classify this", "what is it?", "{\"a\":1}", &[]).unwrap();
         assert_eq!(out, "json.format");
 
         let request = server.join().unwrap().to_lowercase();

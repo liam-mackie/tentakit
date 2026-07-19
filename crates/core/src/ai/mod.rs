@@ -74,6 +74,16 @@ pub struct ToolCallResult {
     pub content: String,
 }
 
+/// One completed exchange of an ongoing ask, threaded into a follow-up so the
+/// model continues the conversation aware of what it already said. The
+/// `question` is the user's words alone — no context block, which is rebuilt
+/// fresh for the live turn — and `answer` is the model's final reply as shown.
+#[derive(Debug, Clone)]
+pub struct Turn {
+    pub question: String,
+    pub answer: String,
+}
+
 /// One step of the agentic loop, surfaced live so the UI can show what the
 /// model is doing (its thinking, each tool call, each result) while the loop
 /// runs. Providers emit these through the `events` sink of
@@ -125,15 +135,24 @@ pub trait Provider: Send + Sync {
     /// Free-form generation with an explicit system prompt and a separate
     /// context block — the shape [`build_ask`] produces. `system` sets the
     /// assistant's role, `context` carries pre-computed facts, and `question`
-    /// is what to answer; `system` rides in a real system turn.
-    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError>;
+    /// is what to answer; `system` rides in a real system turn. `history` is the
+    /// prior exchanges of an ongoing ask (empty for the first turn), replayed as
+    /// user/assistant turns ahead of the live one so a follow-up continues.
+    fn ask_with(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        history: &[Turn],
+    ) -> Result<String, AiError>;
 
     /// Answer `question` while allowed to call `tools`, driving a multi-round
     /// loop: the model requests a tool, `exec` runs it, the result feeds back,
     /// repeat up to `max_steps`, then a final answer. `exec` is the caller's
     /// executor (it runs the tool and records any side effects it wants);
     /// `events` receives each step (thinking, calls, results) as it happens so
-    /// the UI can narrate the loop live.
+    /// the UI can narrate the loop live. `history` carries the ongoing ask's
+    /// prior exchanges, replayed ahead of the live turn.
     ///
     /// The default ignores `tools` and answers in one shot, so a provider that
     /// can't tool-call still works; `Remote`/`Anthropic` (native tool-calls)
@@ -144,13 +163,14 @@ pub trait Provider: Send + Sync {
         system: &str,
         question: &str,
         context: &str,
+        history: &[Turn],
         tools: &[ToolDef],
         exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
         events: &mut dyn FnMut(AgentEvent),
         max_steps: usize,
     ) -> Result<String, AiError> {
         let _ = (tools, exec, events, max_steps);
-        self.ask_with(system, question, context)
+        self.ask_with(system, question, context, history)
     }
 }
 

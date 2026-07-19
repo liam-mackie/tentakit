@@ -224,6 +224,7 @@ fn ask(prompt: String, model_override: Option<String>) -> anyhow::Result<()> {
         &request.system,
         &prompt,
         &request.context,
+        &[],
         &tools,
         &mut exec,
         &mut events,

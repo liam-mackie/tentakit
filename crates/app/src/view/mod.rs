@@ -12,6 +12,7 @@ use crate::app::{Message, pad};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
 
+pub mod diff;
 pub mod editor;
 pub mod output;
 pub mod palette;

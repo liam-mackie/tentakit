@@ -9,7 +9,7 @@
 //! round-trip can never drop a field it didn't know about.
 
 use super::{
-    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef,
+    AgentEvent, AiError, PingError, PingReport, Provider, ToolCall, ToolCallResult, ToolDef, Turn,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -224,9 +224,14 @@ impl Anthropic {
 }
 
 impl Provider for Anthropic {
-    fn ask_with(&self, system: &str, question: &str, context: &str) -> Result<String, AiError> {
-        let user = super::ask_user_turn(context, question);
-        let messages = vec![json!({"role": "user", "content": user})];
+    fn ask_with(
+        &self,
+        system: &str,
+        question: &str,
+        context: &str,
+        history: &[Turn],
+    ) -> Result<String, AiError> {
+        let messages = opening_messages(question, context, history);
         let resp = self.send(&self.body(system, &messages, None, false, MAX_ASK_TOKENS, false))?;
         answer_or_refusal(&resp)
     }
@@ -236,13 +241,14 @@ impl Provider for Anthropic {
         system: &str,
         question: &str,
         context: &str,
+        history: &[Turn],
         tools: &[ToolDef],
         exec: &mut dyn FnMut(&ToolCall) -> ToolCallResult,
         events: &mut dyn FnMut(AgentEvent),
         max_steps: usize,
     ) -> Result<String, AiError> {
         if tools.is_empty() || max_steps == 0 {
-            return self.ask_with(system, question, context);
+            return self.ask_with(system, question, context, history);
         }
 
         let specs: Vec<Value> = tools
@@ -256,8 +262,7 @@ impl Provider for Anthropic {
             })
             .collect();
 
-        let user = super::ask_user_turn(context, question);
-        let mut messages = vec![json!({"role": "user", "content": user})];
+        let mut messages = opening_messages(question, context, history);
 
         for _ in 0..max_steps {
             // Streamed, so thinking narrates live (delta by delta) rather than
@@ -351,6 +356,20 @@ impl Anthropic {
         let model = value["model"].as_str().map(str::to_string);
         Ok(PingReport { round_trip, model })
     }
+}
+
+/// The opening `messages` array for an ask: the ongoing ask's prior exchanges
+/// replayed as user/assistant turns, then the live user turn (context +
+/// question). The system prompt rides separately in the request body, so it is
+/// not part of this array. The agentic loop grows it with tool turns.
+fn opening_messages(question: &str, context: &str, history: &[Turn]) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(history.len() * 2 + 1);
+    for turn in history {
+        messages.push(json!({"role": "user", "content": turn.question}));
+        messages.push(json!({"role": "assistant", "content": turn.answer}));
+    }
+    messages.push(json!({"role": "user", "content": super::ask_user_turn(context, question)}));
+    messages
 }
 
 /// The `(tool_use_id, call)` pairs in a response's content blocks.
@@ -612,7 +631,7 @@ mod tests {
             r#"{"type":"message","content":[{"type":"text","text":"hello there"}],"stop_reason":"end_turn","model":"claude-opus-4-8"}"#,
         ]);
         let a = Anthropic::new(base, "claude-opus-4-8", "secret-key");
-        let out = a.ask_with("be brief", "hi?", "ctx").unwrap();
+        let out = a.ask_with("be brief", "hi?", "ctx", &[]).unwrap();
         assert_eq!(out, "hello there");
 
         let requests = server.join().unwrap();
@@ -670,7 +689,7 @@ mod tests {
         };
         let mut events = Vec::new();
         let answer = a
-            .ask_agentic("sys", "what is tokio?", "", &tools, &mut exec, &mut |e| events.push(e), 4)
+            .ask_agentic("sys", "what is tokio?", "", &[], &tools, &mut exec, &mut |e| events.push(e), 4)
             .unwrap();
 
         assert_eq!(answer, "Tokio is an async runtime.");

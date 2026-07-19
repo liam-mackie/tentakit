@@ -8,7 +8,9 @@ use iced::widget::{
 use iced::{Element, Length};
 
 use super::{copy_button, error_banner, status_color, truncate};
-use crate::app::{App, AskRun, AskState, CopyMark, Message, PATTERN_ID, ToolRun, pad, plural};
+use crate::app::{
+    App, AskRun, AskState, CopyMark, FOLLOWUP_ID, Message, PATTERN_ID, ToolRun, pad, plural,
+};
 use crate::icons::{self, icon};
 use crate::keys::Action;
 use crate::theme::{self, Tokens};
@@ -18,7 +20,7 @@ use tentakit_core::{MarkedText, Output, ParamKind, ParamSpec, Params};
 pub fn view(app: &App, t: Tokens) -> Element<'_, Message> {
     // An ask shares the panel slot with tool runs; when present it is what shows.
     if let Some(ask) = app.active_tab().ask.as_ref() {
-        return panel(t, ask_header(app, t, ask), ask_body(t, ask));
+        return panel(t, ask_header(app, t, ask), ask_body(app, t, ask));
     }
 
     let Some(run) = app.active_tab().output.as_ref() else {
@@ -243,22 +245,16 @@ fn expression_body<'a>(
             }
         }
         Ok(out) => {
-            // The editor shows the matches in place when it can (a current,
-            // full-buffer run); the panel's own text view is the fallback for
-            // runs the editor can't mirror — e.g. one scoped to a selection.
-            if app.editor_marked_text().is_none()
+            let replace_mode = run.params.get("mode") == Some("replace");
+            // Match mode echoes the highlighted source in the panel when the
+            // editor can't mirror it (a selection-scoped run). Replace mode's
+            // whole diff lives in the edit area now, so the panel just carries
+            // the per-match cards (each with its own change and replace).
+            if !replace_mode
+                && app.editor_marked_text().is_none()
                 && let Some(marks) = out.marks.as_ref().filter(|m| !m.text.is_empty())
             {
                 inner = inner.push(labelled(t, "TEST TEXT", marked_text(t, marks)));
-            }
-            if run.params.get("mode") == Some("replace") {
-                // The substituted text with each injected span tinted by its
-                // match, so what landed where stays visible.
-                let result = match out.result.as_ref().filter(|r| !r.text.is_empty()) {
-                    Some(res) => labelled(t, "RESULT", marked_text(t, res)),
-                    None => labelled(t, "RESULT", raw(t, out)),
-                };
-                inner = inner.push(result);
             }
             inner = inner.push(sections(app, t, out));
             if let Some(more) = show_more(t, out) {
@@ -337,6 +333,36 @@ fn expression_status<'a>(t: Tokens, run: &'a ToolRun) -> Option<Element<'a, Mess
     }
 }
 
+/// A match card's own change: the matched text struck red, an arrow, then the
+/// replacement in green (or "removed" when it expands to nothing).
+fn match_change<'a>(t: Tokens, old: &str, new: &str) -> Element<'a, Message> {
+    let new_el: Element<'a, Message> = if new.is_empty() {
+        text("removed").size(12.5).color(t.fg_faint).into()
+    } else {
+        text(new.to_string()).size(12.5).font(theme::mono()).color(t.success).into()
+    };
+    row![
+        text(old.to_string()).size(12.5).font(theme::mono()).color(t.danger),
+        text("→").size(12.5).color(t.fg_faint),
+        new_el,
+    ]
+    .spacing(8.0)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+/// A single match's replace icon: substitutes just that match in the editor,
+/// leaving the rest of the buffer intact.
+fn replace_match_button(t: Tokens, offset: usize) -> Element<'static, Message> {
+    let control: Element<'static, Message> =
+        button(icon(icons::ARROW_LEFT_RIGHT, 12.0).color(t.fg_faint))
+            .on_press(Message::ReplaceMatch(offset))
+            .padding(pad(2.0, 4.0))
+            .style(theme::icon_button(t))
+            .into();
+    with_hint(t, control, Some("Replace this match in editor"))
+}
+
 /// A faint uppercase label over a block, echoing the section-title treatment.
 fn labelled<'a>(t: Tokens, label: &'static str, content: Element<'a, Message>) -> Element<'a, Message> {
     Column::new()
@@ -401,6 +427,10 @@ fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message
     // while the run's offsets actually index the editor buffer — the same
     // gate as the editor's in-place washes.
     let jumpable = app.editor_marked_text().is_some();
+    // In replace mode each match card carries its own change and a one-match
+    // replace, instead of the jump icon — the editor shows the whole diff, so
+    // there is nowhere to jump to.
+    let replaceable = app.is_regex_replace_run();
     let mut col = Column::new().spacing(16.0).width(Length::Fill);
     // A flattened index across every section, so each row's copy button targets
     // the same row the app's `output_row_value` resolves.
@@ -410,12 +440,21 @@ fn sections<'a>(app: &'a App, t: Tokens, out: &'a Output) -> Element<'a, Message
         let title: Element<'a, Message> =
             text(section.title.clone()).size(10.5).font(theme::semibold()).color(t.fg_faint).into();
         block = block.push(match section.anchor.filter(|_| jumpable) {
-            Some(offset) => row![title, jump_button(t, offset)]
-                .spacing(6.0)
-                .align_y(Vertical::Center)
-                .into(),
+            Some(offset) => {
+                let control =
+                    if replaceable { replace_match_button(t, offset) } else { jump_button(t, offset) };
+                Row::new().spacing(6.0).align_y(Vertical::Center).push(title).push(control).into()
+            }
             None => title,
         });
+        // The match's own change, beneath its title: old → new.
+        if replaceable
+            && jumpable
+            && let Some(offset) = section.anchor
+            && let Some((old, new)) = app.match_diff(offset)
+        {
+            block = block.push(container(match_change(t, &old, &new)).padding(pad(0.0, 8.0)));
+        }
         for r in &section.rows {
             let value =
                 text(r.value.clone()).size(13.0).font(theme::mono()).color(status_color(t, r.status));
@@ -498,13 +537,17 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
     .spacing(12.0)
     .align_y(Vertical::Center);
 
+    // Every affordance in the header acts on the current (last) turn.
+    let current = ask.current();
+    let done = matches!(current.state, AskState::Done(_));
+
     let mut controls = Row::new().spacing(8.0).align_y(Vertical::Center);
     controls = controls.push(label);
     controls = controls.push(Space::new().width(Length::Fill));
     // Agent-proposed buffer edits (Propose mode): apply them, or discard.
-    if matches!(ask.state, AskState::Done(_)) && !ask.staged.is_empty() {
+    if done && !current.staged.is_empty() {
         let apply = button(
-            text(format!("Apply {}", plural(ask.staged.len(), "edit")))
+            text(format!("Apply {}", plural(current.staged.len(), "edit")))
                 .size(12.0)
                 .font(theme::semibold())
                 .color(t.on_accent),
@@ -519,14 +562,14 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
         controls = controls.push(apply);
         controls = controls.push(discard);
     }
-    if matches!(ask.state, AskState::Done(_)) {
+    if done {
         let copied = matches!(app.copied, Some((CopyMark::Output, _)));
         controls = controls.push(copy_button(t, copied, Message::CopyOutput));
     }
-    // The trace toggle appears once the loop has narrated anything. It flips
-    // this ask's own expanded state — the persisted Settings row only decides
-    // whether a *new* ask starts out narrating.
-    if !ask.trace.is_empty() {
+    // The trace toggle appears once any turn has narrated. It flips the whole
+    // thread's expanded state — the persisted Settings row only decides whether
+    // a *new* ask starts out narrating.
+    if ask.turns.iter().any(|turn| !turn.trace.is_empty()) {
         let toggle: Element<'static, Message> = button(
             icon(icons::TERMINAL, 14.0).color(if ask.trace_open { t.accent } else { t.fg_muted }),
         )
@@ -543,21 +586,52 @@ fn ask_header<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Messa
             .style(theme::icon_button(t)),
     );
 
-    iced::widget::column![controls, text(truncate(&ask.question, 88)).size(12.5).color(t.fg_muted)]
+    // The per-turn questions live in the body now, so the header is just the
+    // provider label and its controls.
+    controls.into()
+}
+
+fn ask_body<'a>(app: &'a App, t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
+    let mut col = Column::new().spacing(16.0).width(Length::Fill);
+    let last = ask.turns.len().saturating_sub(1);
+    for (i, turn) in ask.turns.iter().enumerate() {
+        col = col.push(ask_turn(app, t, ask, turn));
+        if i < last {
+            col = col.push(super::divider(t));
+        }
+    }
+    // The follow-up composer appears once the current turn has settled, so a
+    // reply can't race an in-flight dispatch.
+    if ask.can_follow_up() {
+        col = col.push(followup_composer(t, ask));
+    }
+
+    scrollable(container(col).width(Length::Fill).align_y(Vertical::Top))
         .spacing(6.0)
+        .style(theme::scroll(t))
         .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
-fn ask_body<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
-    // The loop's live narration sits above whatever the ask's state shows —
-    // the spinner while pending, the answer once done, the error on failure.
-    // It shows while the ask's own `trace_open` is up: on by default while
-    // running (per the Settings default), collapsed once the answer lands.
-    let trace: Option<Element<'a, Message>> =
-        (ask.trace_open && !ask.trace.is_empty()).then(|| trace_block(t, &ask.trace));
+/// One turn of the conversation: the question, then (when the trace is open)
+/// this turn's narration, then the answer / spinner / error, then any edits it
+/// proposed.
+fn ask_turn<'a>(
+    app: &'a App,
+    t: Tokens,
+    ask: &'a AskRun,
+    turn: &'a crate::app::AskTurn,
+) -> Element<'a, Message> {
+    let mut block = Column::new().spacing(10.0).width(Length::Fill);
+    block = block
+        .push(speaker("You", t.fg_faint, text(turn.question.clone()).size(13.0).color(t.fg).into()));
 
-    let tail: Element<'a, Message> = match &ask.state {
+    if ask.trace_open && !turn.trace.is_empty() {
+        block = block.push(trace_block(t, &turn.trace));
+    }
+
+    let tail: Element<'a, Message> = match &turn.state {
         // Otto's ink cloud: the three layers live in the SVG; the tint pulses
         // slowly on the app's animation tick (opacity-only, cheap).
         AskState::Pending => row![
@@ -571,22 +645,72 @@ fn ask_body<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
         .spacing(9.0)
         .align_y(Vertical::Center)
         .into(),
-        AskState::Done(answer) => text(answer.clone()).size(13.0).color(t.fg).into(),
+        AskState::Done(answer) => {
+            speaker("Otto", t.accent, text(answer.clone()).size(13.0).color(t.fg).into())
+        }
         AskState::Failed(err) => error_banner(t, "The ask didn't go through", err),
     };
+    block = block.push(tail);
 
-    let mut col = Column::new().spacing(14.0).width(Length::Fill);
-    if let Some(trace) = trace {
-        col = col.push(trace);
+    if let Some(edits) = staged_edits(app, t, &turn.staged) {
+        block = block.push(edits);
     }
-    col = col.push(tail);
+    block.into()
+}
 
-    scrollable(container(col).width(Length::Fill).align_y(Vertical::Top))
-        .spacing(6.0)
-        .style(theme::scroll(t))
-        .width(Length::Fill)
-        .height(Length::Fill)
+/// A chat line: a fixed-width speaker tag beside the turn's content, so the
+/// "You"/"Otto" labels form a column the eye can scan down the transcript.
+fn speaker<'a>(
+    who: &'static str,
+    tint: iced::Color,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    row![
+        container(text(who).size(10.5).font(theme::semibold()).color(tint))
+            .width(Length::Fixed(38.0)),
+        container(body).width(Length::Fill),
+    ]
+    .spacing(10.0)
+    .align_y(Vertical::Top)
+    .into()
+}
+
+/// The reply box under the transcript: ⏎ sends a follow-up that continues the
+/// conversation. Bound to the run's own draft so it survives tab switches.
+fn followup_composer<'a>(t: Tokens, ask: &'a AskRun) -> Element<'a, Message> {
+    text_input("Reply to continue…", &ask.draft)
+        .id(FOLLOWUP_ID)
+        .on_input(Message::AskFollowUpChanged)
+        .on_submit(Message::AskFollowUpSubmit)
+        .padding(pad(9.0, 12.0))
+        .size(13.0)
+        .style(theme::param_input(t))
         .into()
+}
+
+/// The agent's proposed buffer edits (Propose mode, before Apply) as diffs: a
+/// replacement diffs against what it would overwrite (the selection, else the
+/// buffer); an insertion shows as added lines. `None` when nothing is staged.
+fn staged_edits<'a>(
+    app: &'a App,
+    t: Tokens,
+    staged: &'a [crate::agent::StagedEdit],
+) -> Option<Element<'a, Message>> {
+    use crate::agent::StagedEdit;
+    if staged.is_empty() {
+        return None;
+    }
+    let base = app.edit_base();
+    let mut col = Column::new().spacing(10.0).width(Length::Fill);
+    for edit in staged {
+        col = col.push(match edit {
+            StagedEdit::Replace(new) => labelled(t, "PROPOSED EDIT", super::diff::view(t, &base, new)),
+            StagedEdit::Insert(text) => {
+                labelled(t, "PROPOSED INSERT", super::diff::view(t, "", text))
+            }
+        });
+    }
+    Some(col.into())
 }
 
 /// The agent's narration as a quiet tile: thinking in faint prose, each tool

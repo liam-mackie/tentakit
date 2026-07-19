@@ -7,7 +7,7 @@ use iced::widget::{Column, Space, button, container, row, scrollable, text, text
 use iced::{Element, Length, Padding};
 
 use super::divider;
-use crate::app::{App, AskAvail, Message, PALETTE_ID, PaletteRow, pad, plural};
+use crate::app::{App, AskAvail, Message, PALETTE_ID, PALETTE_LIST_ID, PaletteRow, pad, plural};
 use crate::icons::{self, icon};
 use crate::theme::{self, Tokens};
 
@@ -99,6 +99,7 @@ fn list_body(app: &App, t: Tokens) -> Element<'_, Message> {
     // Long result sets scroll; short ones hug their content.
     let listing: Element<'_, Message> = if app.palette_rows.len() > 7 {
         scrollable(list)
+            .id(PALETTE_LIST_ID)
             .spacing(4.0)
             .style(theme::scroll(t))
             .height(Length::Fixed(340.0))

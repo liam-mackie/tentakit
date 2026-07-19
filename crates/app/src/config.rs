@@ -166,6 +166,16 @@ pub struct Config {
     /// divider. `None` means the default split; the app clamps on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_share: Option<f32>,
+    /// The window's last size `(width, height)`, so a summon reopens at the size
+    /// the user left it. `None` before the first resize (a fresh install opens
+    /// at the default). Position stays session-only by design; only size sticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<(f32, f32)>,
+    /// The regex replace preview's diff style: `false` (default) is the stacked
+    /// unified diff, `true` the side-by-side (left→right) view. Toggled in the
+    /// preview's header and remembered.
+    #[serde(default)]
+    pub diff_split: bool,
     #[serde(default)]
     pub ai: AiConfig,
     #[serde(default, skip_serializing_if = "KeysConfig::is_empty")]

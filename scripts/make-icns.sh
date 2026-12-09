@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# make-icns.sh — regenerate the Tentakit app-icon artifacts from the CoreGraphics
-# source. Run this whenever assets/macos/make-icon.swift changes; it produces the
-# reviewable, committed artifacts:
+# make-icns.sh — regenerate the Tentakit app-icon artifacts: the mascot
+# (assets/brand/tentakit.png) composited onto the tile by make-icon.swift. Run
+# this whenever either changes; it produces the reviewable, committed artifacts:
 #
 #   assets/macos/Tentakit-1024.png   the 1024x1024 master render
 #   assets/macos/Tentakit.icns       the packaged icon (all sizes + @2x)
@@ -18,7 +18,7 @@ master="$macos/Tentakit-1024.png"
 icns="$macos/Tentakit.icns"
 
 echo "==> Rendering 1024 master"
-swift "$macos/make-icon.swift" "$master"
+swift "$macos/make-icon.swift" "$master" "$repo/assets/brand/tentakit.png"
 
 iconset="$(mktemp -d)/Tentakit.iconset"
 mkdir -p "$iconset"

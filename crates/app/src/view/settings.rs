@@ -678,8 +678,8 @@ fn path_control(app: &App, t: Tokens, full: String, index: usize) -> Element<'_,
 }
 
 fn footer(t: Tokens) -> Element<'static, Message> {
-    // The tentacle mark in true Octopus blue — the identity's home base.
-    let mark = super::brand_svg(super::brand_mark(), 28.0, t.octo);
+    // The mascot's shadow in true Octopus blue — the identity's home base.
+    let mark = super::brand_svg(super::brand_shadow(), 28.0, t.octo);
     let card = container(
         row![
             mark,

@@ -4182,6 +4182,6 @@ mod tests {
         assert_eq!((history[0].question.as_str(), history[0].answer.as_str()), ("q1", "a1"));
         assert_eq!((history[1].question.as_str(), history[1].answer.as_str()), ("q2", "a2"));
         // The pending turn (and any failed turn) contributes no history.
-        assert!(ask.can_follow_up() == false);
+        assert!(!ask.can_follow_up());
     }
 }

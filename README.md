@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/brand/tentakit.png" alt="Tentakit — an octopus in a hard hat, tools in every tentacle" width="220">
+</p>
+
 # Tentakit
 
 A keyboard-first developer toolkit that runs as both a CLI and a desktop UI from
@@ -289,9 +293,10 @@ the notarization flows from the environment — the two above, or a local
 `notarytool store-credentials` keychain profile named in `NOTARY_PROFILE`. With
 no signing identity set it produces an unsigned `.dmg` + `.tar.gz`, and
 `PACKAGE_DRY_RUN=1 ./scripts/package-macos.sh v0.1.0` prints the exact
-codesign/notarytool commands without running them. The icon is generated from
-`assets/macos/make-icon.swift`; rerun `scripts/make-icns.sh` after editing it to
-refresh `Tentakit-1024.png` and `Tentakit.icns`.
+codesign/notarytool commands without running them. The icon is the mascot
+(`assets/brand/tentakit.png`) composited onto its tile by
+`assets/macos/make-icon.swift`; rerun `scripts/make-icns.sh` after editing
+either to refresh `Tentakit-1024.png` and `Tentakit.icns`.
 
 ### Screenshot harness
 

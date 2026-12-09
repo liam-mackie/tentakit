@@ -20,26 +20,14 @@ pub mod popup;
 pub mod settings;
 pub mod statusbar;
 
-/// The tentacle logo mark (Claude Design, Ink direction). `currentColor`, so
-/// callers tint it from the tokens via [`brand_svg`].
-fn brand_mark() -> svg::Handle {
+/// The mascot's silhouette (traced from `tentakit.png` by `make-shadow.swift`).
+/// `currentColor`, so callers tint it from the tokens via [`brand_svg`].
+fn brand_shadow() -> svg::Handle {
     static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
     HANDLE
         .get_or_init(|| {
             svg::Handle::from_memory(
-                include_bytes!("../../../../assets/brand/tentakit-mark.svg").as_slice(),
-            )
-        })
-        .clone()
-}
-
-/// The larger empty-state framing of the mark, for the editor watermark.
-fn brand_emptystate() -> svg::Handle {
-    static HANDLE: OnceLock<svg::Handle> = OnceLock::new();
-    HANDLE
-        .get_or_init(|| {
-            svg::Handle::from_memory(
-                include_bytes!("../../../../assets/brand/tentakit-emptystate.svg").as_slice(),
+                include_bytes!("../../../../assets/brand/tentakit-shadow.svg").as_slice(),
             )
         })
         .clone()

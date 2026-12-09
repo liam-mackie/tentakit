@@ -319,13 +319,16 @@ fn tokenize(s: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// Changed byte ranges per side, one `Vec` for `a` and one for `b`.
+type SidePair = (Vec<Range<usize>>, Vec<Range<usize>>);
+
 /// The byte ranges of `a` and `b` that differ, by LCS over [`tokenize`]'s
 /// tokens, adjacent changed tokens merged into one range. `None` when a side
 /// exceeds [`INTRA_TOKEN_CAP`] or the pair shares less than half its tokens —
 /// a rewrite reads better as a plain wash than a line-wide highlight. Tokens,
 /// not bytes: renaming the identifiers in `log_totals(total)` swaps most of
 /// the line's characters but leaves its shape intact, and should highlight.
-fn intra_line(a: &str, b: &str) -> Option<(Vec<Range<usize>>, Vec<Range<usize>>)> {
+fn intra_line(a: &str, b: &str) -> Option<SidePair> {
     let ta = tokenize(a);
     let tb = tokenize(b);
     if ta.len() > INTRA_TOKEN_CAP || tb.len() > INTRA_TOKEN_CAP {

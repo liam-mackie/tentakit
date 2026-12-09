@@ -2,16 +2,16 @@
 //
 // make-icon.swift — draws the Tentakit app-icon master (1024x1024 PNG).
 //
-//   swift make-icon.swift out.png
+//   swift make-icon.swift out.png mascot.png
 //
 // Big Sur-style: a full-bleed rounded rectangle on Apple's 1024 grid (824pt
 // content square, ~100px margin, ~22.4% corner radius), a vertical gradient
-// from the app's deep navy background into a hint of the accent blue, and a
-// centred white octopus/"T" monogram — a clean geometric T whose stem splits
-// into three tentacle curls at its base.
+// from the app's deep navy background into a hint of the accent blue, with the
+// Tentakit mascot (assets/brand/tentakit.png) centred on the tile by its
+// visible (alpha) bounding box.
 //
-// Pure CoreGraphics, no assets. After editing this, run scripts/make-icns.sh to
-// refresh the committed Tentakit-1024.png master and Tentakit.icns.
+// After editing this, run scripts/make-icns.sh to refresh the committed
+// Tentakit-1024.png master and Tentakit.icns.
 
 import CoreGraphics
 import Foundation
@@ -39,15 +39,16 @@ func comps(_ r: Int, _ g: Int, _ b: Int, _ a: CGFloat = 1) -> [CGFloat] {
 let gradTop = comps(0x0b, 0x0d, 0x10)      // bg0
 let gradMid = comps(0x14, 0x27, 0x45)
 let gradBot = comps(0x1c, 0x3d, 0x74)      // navy with a hint of accent
-let glyphColor = comps(0xf3, 0xf7, 0xfd)   // near-white, faintly cool
 
 // --- context ----------------------------------------------------------------
 
-guard CommandLine.arguments.count >= 2 else {
-    FileHandle.standardError.write("usage: swift make-icon.swift out.png\n".data(using: .utf8)!)
+guard CommandLine.arguments.count >= 3 else {
+    FileHandle.standardError.write(
+        "usage: swift make-icon.swift out.png mascot.png\n".data(using: .utf8)!)
     exit(2)
 }
 let outPath = CommandLine.arguments[1]
+let mascotPath = CommandLine.arguments[2]
 
 let px = Int(canvas)
 guard let ctx = CGContext(
@@ -100,78 +101,60 @@ ctx.drawRadialGradient(
 )
 ctx.restoreGState()
 
-// --- glyph: the octopus "T" -------------------------------------------------
+// --- mascot -------------------------------------------------------------------
 
-let stroke: CGFloat = 62
-ctx.setLineCap(.round)
-ctx.setLineJoin(.round)
-ctx.setLineWidth(stroke)
-ctx.setStrokeColor(red: glyphColor[0], green: glyphColor[1], blue: glyphColor[2], alpha: glyphColor[3])
-
-// Mirror a point across the vertical centre line.
-func mir(_ p: CGPoint) -> CGPoint { CGPoint(x: 2 * cx - p.x, y: p.y) }
-
-// The whole glyph is nudged down a touch so it reads optically centred in the
-// tile (the heavy crossbar sits up top, so true-centre looks high).
-let dy: CGFloat = -18
-
-// The T. Bar across the top, stem down the middle. y-up: larger y = higher.
-let barY: CGFloat = 700 + dy
-let barHalf: CGFloat = 150
-let stemBaseY: CGFloat = 476 + dy
-
-let tee = CGMutablePath()
-tee.move(to: CGPoint(x: cx - barHalf, y: barY))
-tee.addLine(to: CGPoint(x: cx + barHalf, y: barY))
-tee.move(to: CGPoint(x: cx, y: barY))
-tee.addLine(to: CGPoint(x: cx, y: stemBaseY))
-ctx.addPath(tee)
-ctx.strokePath()
-
-// Tentacles: three arms fanning from the stem base. Each is its own subpath so
-// its tip gets a round cap. The outer arms sweep wide, ease down, then their
-// tips crook back up — an open curl (never closing into a loop, which would
-// trap a background dot) that reads as an octopus arm. A short centre arm keeps
-// the mark grounded. Left is drawn explicitly; right is its mirror.
-func tentacleLeft() -> CGMutablePath {
-    let p = CGMutablePath()
-    p.move(to: CGPoint(x: cx, y: stemBaseY))
-    // sweep out wide and down to the left
-    p.addCurve(to: CGPoint(x: 342, y: 372 + dy),
-               control1: CGPoint(x: 458, y: 448 + dy),
-               control2: CGPoint(x: 392, y: 388 + dy))
-    // round the low point of the arm
-    p.addCurve(to: CGPoint(x: 286, y: 380 + dy),
-               control1: CGPoint(x: 314, y: 362 + dy),
-               control2: CGPoint(x: 296, y: 366 + dy))
-    // tip crooks back up and outward — an open curl, kept clear of the arm
-    p.addCurve(to: CGPoint(x: 306, y: 456 + dy),
-               control1: CGPoint(x: 274, y: 398 + dy),
-               control2: CGPoint(x: 284, y: 442 + dy))
-    return p
+guard let mascotSource = CGImageSourceCreateWithURL(
+    URL(fileURLWithPath: mascotPath) as CFURL, nil),
+    let mascot = CGImageSourceCreateImageAtIndex(mascotSource, 0, nil)
+else {
+    FileHandle.standardError.write("failed to read mascot \(mascotPath)\n".data(using: .utf8)!)
+    exit(1)
 }
 
-func tentacleCenter() -> CGMutablePath {
-    let p = CGMutablePath()
-    p.move(to: CGPoint(x: cx, y: stemBaseY))
-    // a short straight arm with a rounded tip
-    p.addCurve(to: CGPoint(x: cx, y: 372 + dy),
-               control1: CGPoint(x: cx, y: 440 + dy),
-               control2: CGPoint(x: cx, y: 396 + dy))
-    return p
+// The visible bounding box of the artwork in unit coordinates (y-up), found by
+// scanning the alpha of a small render so the full-resolution source stays
+// cheap. Centring on this — not the PNG canvas — keeps the mascot optically
+// placed however the source file is padded.
+func alphaBBox(of image: CGImage, scan: Int = 256) -> CGRect {
+    var alpha = [UInt8](repeating: 0, count: scan * scan)
+    let scanCtx = CGContext(
+        data: &alpha, width: scan, height: scan, bitsPerComponent: 8, bytesPerRow: scan,
+        space: CGColorSpace?.none,
+        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.alphaOnly.rawValue)
+    )!
+    scanCtx.interpolationQuality = .low
+    scanCtx.draw(image, in: CGRect(x: 0, y: 0, width: scan, height: scan))
+
+    var (minX, minY, maxX, maxY) = (scan, scan, -1, -1)
+    for y in 0..<scan {
+        for x in 0..<scan where alpha[y * scan + x] > 16 {
+            minX = min(minX, x); maxX = max(maxX, x)
+            minY = min(minY, y); maxY = max(maxY, y)
+        }
+    }
+    guard maxX >= 0 else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+    // Buffer rows are top-down; flip to the y-up space everything else uses.
+    return CGRect(
+        x: CGFloat(minX) / CGFloat(scan),
+        y: CGFloat(scan - 1 - maxY) / CGFloat(scan),
+        width: CGFloat(maxX - minX + 1) / CGFloat(scan),
+        height: CGFloat(maxY - minY + 1) / CGFloat(scan)
+    )
 }
 
-let left = tentacleLeft()
-ctx.addPath(left)
-ctx.strokePath()
-
-let right = CGMutablePath()
-right.addPath(left, transform: CGAffineTransform(scaleX: -1, y: 1).translatedBy(x: -canvas, y: 0))
-ctx.addPath(right)
-ctx.strokePath()
-
-ctx.addPath(tentacleCenter())
-ctx.strokePath()
+// Scale so the artwork's longer side spans ~72% of the tile — the Big Sur
+// sweet spot for a full-colour subject on a tile — and centre its bounding
+// box on the tile, nudged down a touch (the hard hat reads heavier than the
+// tentacles, so true-centre looks high).
+let bbox = alphaBBox(of: mascot)
+let content = square * 0.72
+let drawSize = content / max(bbox.width, bbox.height)
+let dy: CGFloat = -10
+let origin = CGPoint(
+    x: cx - (bbox.midX * drawSize),
+    y: cx + dy - (bbox.midY * drawSize)
+)
+ctx.draw(mascot, in: CGRect(x: origin.x, y: origin.y, width: drawSize, height: drawSize))
 
 // --- write PNG --------------------------------------------------------------
 

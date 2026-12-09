@@ -231,8 +231,8 @@ fn diff_toggle(t: Tokens, split: bool) -> Element<'static, Message> {
         .into()
 }
 
-/// The empty tab's brand moment, centred in the paste box: the faint tentacle
-/// mark over a line of copy. Typing dissolves it (the fade the app times);
+/// The empty tab's brand moment, centred in the paste box: the mascot's faint
+/// shadow over a line of copy. Typing dissolves it (the fade the app times);
 /// a paste drops it instantly; an emptied buffer brings it straight back. It
 /// draws over the editor canvas but captures no events, so clicks still land
 /// in the editor beneath it.
@@ -248,7 +248,7 @@ fn watermark(app: &App, t: Tokens) -> Element<'_, Message> {
     // The copy sits centred over the watermark (per the design mock), so the
     // two read as one moment rather than a logo with a caption.
     stack![
-        container(super::brand_svg(super::brand_emptystate(), 230.0, mark_tint))
+        container(super::brand_svg(super::brand_shadow(), 230.0, mark_tint))
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
